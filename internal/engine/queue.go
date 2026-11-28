@@ -12,6 +12,7 @@ import (
 
 	"dp-agt-dsh/internal/config"
 	"dp-agt-dsh/internal/harness"
+	"dp-agt-dsh/internal/runner"
 	"dp-agt-dsh/internal/store"
 )
 
@@ -57,6 +58,12 @@ type Queue struct {
 	// cancelled，HasActiveByLinkid 会放行同 linkid 的新任务，而旧 session 尚未释放，
 	// 造成两个同 linkid 任务重叠。
 	cancelRequested sync.Map
+
+	// dispatcher 控制面侧 runner 调度器（可为 nil，表示无远端 runner，回退本进程执行）。
+	dispatcher *runner.Dispatcher
+
+	// runningRemote 记录远端派发中任务的 taskID → runner 地址，供取消时调 runner /cancel。
+	runningRemote sync.Map
 }
 
 type QueueItem struct {
@@ -73,6 +80,16 @@ func NewQueue(cfg *config.Config, s *store.Store) *Queue {
 	}
 	q.recoverOrphanedTasks()
 	return q
+}
+
+// SetDispatcher 注入 runner 调度器。传入 nil 表示回退本进程执行。
+func (q *Queue) SetDispatcher(d *runner.Dispatcher) {
+	q.dispatcher = d
+}
+
+// Dispatcher 返回 runner 调度器（可能为 nil）。
+func (q *Queue) Dispatcher() *runner.Dispatcher {
+	return q.dispatcher
 }
 
 // TryEnqueue 原子地完成「同 linkid 拒绝 + 队列上限检查 + 写 DB + 入队」，
@@ -351,6 +368,196 @@ func (q *Queue) processItem(item *QueueItem) {
 	if sessionID == "" {
 		sessionID = "s-" + taskID
 	}
+
+	// 有远端 runner 则走派发，否则本进程执行。
+	if q.dispatcher != nil && q.dispatcher.HasRemoteRunners() {
+		q.processItemRemote(item, linkID, sessionID, resumeID, rendered, existingSession)
+		return
+	}
+	q.processItemLocal(item, linkID, sessionID, resumeID, rendered)
+}
+
+// processItemRemote 经 dispatcher 派发到 runner 执行（控制面 + 多 runner 模式）。
+func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, rendered string, existingSession *store.Session) {
+	taskID := item.TaskID
+
+	// 选路：优先 session 亲和（existingSession.runner_id），否则负载最低。
+	preferredRunnerID := ""
+	if existingSession != nil {
+		preferredRunnerID = existingSession.RunnerID
+	}
+	selected := q.dispatcher.SelectRunner(preferredRunnerID)
+	if selected == nil {
+		q.failTask(taskID, "无可用 runner")
+		return
+	}
+
+	// 派发前先落 session + runner_id（session 亲和需要）。
+	_ = q.store.UpsertSession(sessionID, linkID, selected.ID)
+	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
+		"session_id": sessionID,
+		"runner_id":  selected.ID,
+	})
+
+	q.dispatcher.MarkDispatched(selected.ID)
+	defer q.dispatcher.MarkFinished(selected.ID)
+
+	q.runningSessions.Store(taskID, sessionID)
+	defer q.runningSessions.Delete(taskID)
+	defer q.cancelRequested.Delete(taskID)
+	q.runningRemote.Store(taskID, selected.Addr)
+	defer q.runningRemote.Delete(taskID)
+
+	// 构造 RunRequest。
+	req := runner.RunRequest{
+		TaskID:          taskID,
+		LinkID:          linkID,
+		SessionID:       sessionID,
+		Prompt:          rendered,
+		ClaudeMd:        BuildClaudeMdContent(q.store, q.cfg.RawConfig(), q.cfg.Sys.DataDir),
+		ResumeSessionID: resumeID,
+		WorkdirHint:     SanitizeDirName(sessionID),
+		SDKOptions: runner.SDKOptions{
+			Model:                      q.cfg.LLM.Model,
+			TimeoutMs:                  q.cfg.LLM.TimeoutMs,
+			DisableNonessentialTraffic: q.cfg.LLM.DisableNonessentialTraffic,
+		},
+		Env: q.buildRunnerEnv(),
+	}
+
+	var allEvents []harness.SessionEvent
+	var finalResult *runner.RunResult
+
+	done := make(chan struct{})
+	abort := q.dispatcher.StreamRun(selected.Addr, req, func(frame runner.RunFrame) {
+		switch frame.Type {
+		case "session":
+			if frame.SessionID != "" {
+				sessionID = frame.SessionID
+				_ = q.store.UpsertSession(sessionID, linkID, selected.ID)
+				_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
+			}
+		case "msg":
+			var n harness.Notification
+			if err := json.Unmarshal(frame.Notification, &n); err == nil {
+				PublishStream(sessionID, n)
+				if n.Method == "session.event" {
+					if ev, ok := n.Payload["event"].(map[string]interface{}); ok {
+						allEvents = append(allEvents, harness.SessionEvent{
+							Type: getStr(ev, "type"),
+							Data: getMap(ev, "data"),
+							Time: getInt64(ev, "time"),
+						})
+					}
+				}
+			}
+		case "result":
+			finalResult = frame.Result
+		}
+	}, func(err error) {
+		if err != nil {
+			slog.Warn("runner stream ended with error", "task", taskID, "link", linkID, "err", err)
+		}
+		close(done)
+	})
+
+	// 等待收尾；同时监听取消请求。
+	select {
+	case <-done:
+	case <-q.cancelNotify(taskID):
+		abort()
+		<-done
+	}
+
+	// 落库收尾。
+	trace, _ := json.Marshal(allEvents)
+	_ = q.store.UpsertSdkTrace(taskID, string(trace))
+
+	// 取消优先级最高。
+	if _, ok := q.cancelRequested.Load(taskID); ok {
+		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
+			"status":        string(store.StatusCancelled),
+			"session_id":    sessionID,
+			"error_message": "任务已被管理员停止",
+			"finished_at":   store.TimeNowFmt(),
+			"finished_ts":   store.TimeNowMs(),
+		})
+		PublishStream(sessionID, harness.Notification{Method: "end"})
+		slog.Info("task cancelled", "task", taskID, "link", linkID)
+		return
+	}
+
+	if finalResult == nil {
+		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
+			"status":        string(store.StatusFailed),
+			"session_id":    sessionID,
+			"error_message": "runner 未返回结果",
+			"finished_at":   store.TimeNowFmt(),
+			"finished_ts":   store.TimeNowMs(),
+		})
+		PublishStream(sessionID, harness.Notification{Method: "end"})
+		slog.Error("task failed: runner no result", "task", taskID, "link", linkID)
+		return
+	}
+
+	if !finalResult.Success {
+		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
+			"status":        string(store.StatusFailed),
+			"session_id":    sessionID,
+			"sdk_output":    finalResult.FinalResponse,
+			"error_message": finalResult.ErrorMessage,
+			"finished_at":   store.TimeNowFmt(),
+			"finished_ts":   store.TimeNowMs(),
+		})
+		PublishStream(sessionID, harness.Notification{Method: "end"})
+		slog.Error("task failed", "task", taskID, "link", linkID, "err", finalResult.ErrorMessage)
+		return
+	}
+
+	_ = q.store.UpsertSession(sessionID, linkID, selected.ID)
+	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
+		"session_id":  sessionID,
+		"sdk_output":  finalResult.FinalResponse,
+		"status":      string(store.StatusCompleted),
+		"finished_at": store.TimeNowFmt(),
+		"finished_ts": store.TimeNowMs(),
+	})
+	PublishStream(sessionID, harness.Notification{Method: "end"})
+	slog.Info("task completed", "task", taskID, "link", linkID)
+}
+
+// cancelNotify 返回一个在任务被请求取消时关闭的 channel。
+func (q *Queue) cancelNotify(taskID string) <-chan struct{} {
+	ch := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, ok := q.cancelRequested.Load(taskID); ok {
+				close(ch)
+				return
+			}
+		}
+	}()
+	return ch
+}
+
+// buildRunnerEnv 构造派发给 runner 的 env（LLM 认证 + 业务变量）。
+func (q *Queue) buildRunnerEnv() map[string]string {
+	env := BuildBusinessEnv(q.store.GetAllConfigPlain())
+	if q.cfg.LLM.BaseURL != "" {
+		env["DEEPSEEK_BASE_URL"] = q.cfg.LLM.BaseURL
+	}
+	if q.cfg.LLM.AuthToken != "" {
+		env["DEEPSEEK_API_KEY"] = q.cfg.LLM.AuthToken
+	}
+	return env
+}
+
+// processItemLocal 本进程执行（单实例模式 / 无远端 runner 时）。
+func (q *Queue) processItemLocal(item *QueueItem, linkID, sessionID, resumeID, rendered string) {
+	taskID := item.TaskID
+
 	_ = q.store.UpsertSession(sessionID, linkID)
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
 
@@ -656,12 +863,22 @@ func (q *Queue) GetPendingCount() int {
 
 // CancelTask 取消一个任务（支持 pending、inflight 过渡期和 processing）。
 func (q *Queue) CancelTask(taskID string) string {
-	// 1) 处理中的任务：置取消标记并中断 SDK。
+	// 1) 处理中的任务：置取消标记并中断 SDK（远端走 runner /cancel，本地走 ds.CancelSession）。
 	// 不立即写 DB 为 cancelled——那样会在 ds.Run 尚未返回、session 尚未释放前就
 	// 让 HasActiveByLinkid 放行同 linkid 的新任务，造成重叠。真正的 cancelled 落库
 	// 在 processItem 里 ds.Run 返回后完成。
 	if sessionID, ok := q.runningSessions.Load(taskID); ok {
 		q.cancelRequested.Store(taskID, true)
+		// 远端派发中：调 runner /cancel。
+		if addr, ok := q.runningRemote.Load(taskID); ok {
+			if q.dispatcher != nil {
+				if _, err := q.dispatcher.Cancel(addr.(string), taskID); err != nil {
+					slog.Warn("cancel remote task failed", "task", taskID, "runner", addr, "err", err)
+				}
+			}
+			return "processing"
+		}
+		// 本地执行中。
 		q.dsMu.Lock()
 		ds := q.ds
 		q.dsMu.Unlock()

@@ -1,0 +1,43 @@
+# AI 数字员工 (dsh) — Runner 部署（每台 runner 机器上独立启动）
+#
+# 用法（在 runner 服务器上）:
+#   docker compose -f build/compose.runner.yml up -d
+#
+# 环境变量:
+#   IMAGE_TAG       镜像版本（默认 0.1.0）
+#   RUNNER_TOKEN    控制面↔runner 认证 token（必填，与控制面一致）
+#   HOST_UID        宿主机用户 UID（默认 1000）
+#   HOST_GID        宿主机用户 GID（默认 1000）
+#   RUNNER_PORT     runner 监听端口（默认 21001；多 runner 可分别设 21001 / 21002）
+#   RUNNER_MAX_CONCURRENT  单 runner 最大并发任务数（默认 5）
+#   RUNNER_USE_HTTPS       是否 HTTPS（默认 1；与主服务一致，复用 deploy/certs）
+
+services:
+  runner:
+    image: dp-agt-dsh:${IMAGE_TAG:-0.1.0}
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["/app/runner"]
+    environment:
+      RUNTIME_DIR: /app/runtime
+      RUNNER_PORT: ${RUNNER_PORT:-21001}
+      RUNNER_MAX_CONCURRENT: ${RUNNER_MAX_CONCURRENT:-5}
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?RUNNER_TOKEN 必须设置，请先 export RUNNER_TOKEN=xxx}
+      RUNNER_USE_HTTPS: ${RUNNER_USE_HTTPS:-1}
+    volumes:
+      # 会话历史持久化（DSH 的 session.v4.jsonl.zstd 落盘目录）。
+      # 挂载后 runner 重建仍能 resume 同一 linkid 的会话；不挂载则重启即丢、resume 降级新建。
+      - ../data/runner-home:/app/runtime/dsh-home
+      # 日志（可选）
+      - ../data/logs:/app/runtime/logs
+    ports:
+      - "${RUNNER_PORT:-21001}:${RUNNER_PORT:-21001}"
+    networks:
+      - default
+      - llm_net
+    restart: unless-stopped
+
+# runner 需要访问 LLM 网关等外部服务（与任务执行有关）。
+# llm_net 为已存在的外部网络，用于容器名直连；多机部署用宿主机 IP 时该网络冗余、无副作用。
+networks:
+  llm_net:
+    external: true

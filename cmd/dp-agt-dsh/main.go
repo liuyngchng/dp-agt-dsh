@@ -20,6 +20,7 @@ import (
 	"dp-agt-dsh/internal/engine"
 	"dp-agt-dsh/internal/gateway"
 	"dp-agt-dsh/internal/logutil"
+	"dp-agt-dsh/internal/runner"
 	"dp-agt-dsh/internal/store"
 )
 
@@ -95,6 +96,18 @@ func main() {
 
 	// 任务队列
 	q := engine.NewQueue(cfg, s)
+
+	// runner 调度器（控制面 + 多 runner 拆分；无 runner 配置时 dispatcher 为空，回退本进程执行）。
+	if len(cfg.Runner.Addresses) > 0 {
+		dispatcher, err := runner.NewDispatcher(s, cfg)
+		if err != nil {
+			slog.Error("init dispatcher", "err", err)
+			os.Exit(1)
+		}
+		defer dispatcher.Close()
+		q.SetDispatcher(dispatcher)
+		slog.Info("runner dispatcher ready", "runners", len(cfg.Runner.Addresses))
+	}
 	slog.Info("task queue ready")
 
 	// 认证

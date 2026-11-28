@@ -40,6 +40,36 @@ func (h *AdminHandler) sessionWorkDir(session *store.Session) string {
 	return engine.SessionWorkDir(h.cfg.RuntimeTasksDir(), session.SessionID)
 }
 
+// proxyToRunner 把会话相关请求转发到持有该 session 的 runner。
+// 返回 true 表示已转发（或 runner 返回了响应）；false 表示 runner 不可达，调用方可回退本地处理。
+func (h *AdminHandler) proxyToRunner(w http.ResponseWriter, r *http.Request, runnerID, path string) bool {
+	d := h.queue.Dispatcher()
+	if d == nil {
+		return false
+	}
+	runner := d.GetRunnerByID(runnerID)
+	if runner == nil || runner.Status != "up" {
+		return false
+	}
+
+	var code int
+	var body []byte
+	var err error
+	if r.Method == http.MethodDelete {
+		code, body, err = d.ProxyDelete(runner.Addr, path)
+	} else {
+		code, body, err = d.ProxyGet(runner.Addr, path)
+	}
+	if err != nil {
+		slog.Warn("proxy to runner failed", "runner", runner.Name, "path", path, "err", err)
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+	return true
+}
+
 // ── 模拟数据（预填样本，非 mock 执行模式）──
 
 func (h *AdminHandler) HandleMock(w http.ResponseWriter, r *http.Request) {
@@ -1735,6 +1765,13 @@ func (h *AdminHandler) HandleSessionMessages(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// 会话在远端 runner 上：转发到 runner 读会话历史。
+	if session, _ := h.store.GetSession(sessionID); session != nil && session.RunnerID != "" && h.queue.Dispatcher() != nil {
+		if h.proxyToRunner(w, r, session.RunnerID, "/session/"+sessionID+"/messages") {
+			return
+		}
+	}
+
 	rawEvents := h.loadSessionEvents(sessionID)
 	messages := convertEventsToFrontend(rawEvents)
 
@@ -1817,10 +1854,22 @@ func (h *AdminHandler) HandleSessionDelete(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, 404, resp(1001, "会话不存在", "", "", nil))
 		return
 	}
-	// 逻辑删除：该 linkid 下未完成任务标记为 cancelled，session 标记为 closed，
+
+	// 逻辑删除（控制面 DB 状态必须始终由控制面维护）：
+	// 该 linkid 下未完成任务标记为 cancelled，session 标记为 closed。
 	cancelled := h.store.CancelByLinkid(session.LinkID)
 	h.store.CloseSession(sessionID)
-	// 删除工作目录（按 sessionID 命名，位于 runtime/tasks）
+
+	// 会话在远端 runner 上：转发删除（runner 侧删 workdir + 会话历史 + 取消在跑任务）。
+	// 转发失败不阻塞（磁盘文件残留，后续 cleanup / resume 降级兜底）。
+	if session.RunnerID != "" && h.queue.Dispatcher() != nil {
+		if h.proxyToRunner(w, r, session.RunnerID, "/session/"+sessionID) {
+			slog.Info("session_deleted", "session", sessionID, "linkid", session.LinkID, "cancelled_tasks", cancelled, "runner", session.RunnerID)
+			return
+		}
+	}
+
+	// 本地模式 / runner 不可达：删本地工作目录。
 	workDir := engine.SessionWorkDir(h.cfg.RuntimeTasksDir(), sessionID)
 	if _, err := os.Stat(workDir); err == nil {
 		_ = os.RemoveAll(workDir)
@@ -1844,6 +1893,15 @@ func (h *AdminHandler) HandleSessionFiles(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 404, resp(1001, "会话不存在", "", "", nil))
 		return
 	}
+
+	// 会话在远端 runner 上：转发到 runner。
+	if session.RunnerID != "" && h.queue.Dispatcher() != nil {
+		if r := h.proxyToRunner(w, r, session.RunnerID, "/session/"+sessionID+"/files"); r {
+			return
+		}
+		// 转发失败回退本地（runner 可能已下线，本地目录为空）。
+	}
+
 	workDir := h.sessionWorkDir(session)
 	if _, err := os.Stat(workDir); err != nil {
 		writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{"workDir": workDir, "files": []interface{}{}}))
@@ -1916,6 +1974,13 @@ func (h *AdminHandler) HandleSessionFileContent(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	// 会话在远端 runner 上：转发到 runner。
+	if session.RunnerID != "" && h.queue.Dispatcher() != nil {
+		if r := h.proxyToRunner(w, r, session.RunnerID, "/session/"+sessionID+"/file-content?path="+url.QueryEscape(relPath)); r {
+			return
+		}
+	}
+
 	workDir := h.sessionWorkDir(session)
 	fullPath, ok := h.safeWorkPath(workDir, relPath)
 	if !ok {
@@ -1962,6 +2027,13 @@ func (h *AdminHandler) HandleSessionFileDownload(w http.ResponseWriter, r *http.
 	if session == nil {
 		writeJSON(w, 404, resp(1001, "会话不存在", "", "", nil))
 		return
+	}
+
+	// 会话在远端 runner 上：转发到 runner 下载。
+	if session.RunnerID != "" && h.queue.Dispatcher() != nil {
+		if r := h.proxyToRunner(w, r, session.RunnerID, "/session/"+sessionID+"/file-download?path="+url.QueryEscape(relPath)); r {
+			return
+		}
 	}
 
 	workDir := h.sessionWorkDir(session)

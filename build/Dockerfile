@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # AI 数字员工 (dsh) — 多阶段构建
 # 基于 ubuntu:24.04，用 docker buildx 构建
 
@@ -25,8 +24,11 @@ RUN GOPROXY=https://goproxy.cn,direct go mod download || true
 COPY . .
 
 # 构建（CGO 需要 gcc，SQLite 走纯 Go 驱动则不需要；这里保留 CGO 兼容）
+# 同镜像双入口：dp-agt-dsh（控制面）+ runner（执行节点）
 RUN GOPROXY=https://goproxy.cn,direct CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
-    go build -ldflags="-s -w" -o /out/dp-agt-dsh ./cmd/dp-agt-dsh
+    go build -ldflags="-s -w" -o /out/dp-agt-dsh ./cmd/dp-agt-dsh && \
+    GOPROXY=https://goproxy.cn,direct CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
+    go build -ldflags="-s -w" -o /out/runner ./cmd/runner
 
 # ---------- 阶段 2: 运行时 ----------
 FROM ubuntu:24.04
@@ -46,8 +48,9 @@ ENV TZ=Asia/Shanghai
 
 WORKDIR /app
 
-# 复制 Go 二进制
+# 复制 Go 二进制（控制面 + runner 两个入口）
 COPY --from=builder /out/dp-agt-dsh /app/dp-agt-dsh
+COPY --from=builder /out/runner /app/runner
 
 # 复制 dsh 运行时二进制 + sidecar
 COPY bin/deepseek-harness-sdk-runtime-linux-x64 /app/bin/deepseek-harness-sdk-runtime-linux-x64
@@ -67,7 +70,8 @@ RUN mkdir -p /app/data/tasks /app/data/logs /app/data/dsh-home
 
 # 会话工作目录（容器内部，不映射到宿主机）。
 # 容器以 --user HOST_UID:GID 运行，目录需对任意 uid 可写。
-RUN mkdir -p /app/runtime/tasks && chmod 0777 /app/runtime /app/runtime/tasks
+# runner 侧：runtime/tasks（工作目录）+ runtime/dsh-home（会话历史落盘，可挂载持久化）。
+RUN mkdir -p /app/runtime/tasks /app/runtime/dsh-home && chmod 0777 /app/runtime /app/runtime/tasks /app/runtime/dsh-home
 
 # 复制配置模板
 COPY data/cfg.yml.template /app/data/cfg.yml.template

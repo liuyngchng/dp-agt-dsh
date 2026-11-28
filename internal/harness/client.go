@@ -615,6 +615,9 @@ func findDSHBin() string {
 		"../bin/deepseek-harness-sdk-runtime-linux-x64",
 		"./bin/deepseek-harness-sdk-runtime-linux-x64",
 	}
+	if v := os.Getenv("DSH_BIN"); v != "" {
+		candidates = append([]string{v}, candidates...)
+	}
 	if exePath, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exePath)
 		candidates = append(candidates,

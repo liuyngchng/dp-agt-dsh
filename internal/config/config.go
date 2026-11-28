@@ -15,6 +15,23 @@ type Config struct {
 	Server ServerConfig `yaml:"server"`
 	Sys    SysConfig    `yaml:"sys"`
 	LLM    LLMConfig    `yaml:"llm"`
+	Runner RunnerConfig `yaml:"runner"`
+}
+
+// RunnerConfig 控制面 ↔ runner 拆分配置。
+type RunnerConfig struct {
+	Token             string         `yaml:"token"`
+	HeartbeatMs       int            `yaml:"heartbeat_ms"`
+	ConnectTimeoutMs  int            `yaml:"connect_timeout_ms"`
+	RequestTimeoutMs  int            `yaml:"request_timeout_ms"`
+	Addresses         []RunnerAddress `yaml:"addresses"`
+}
+
+// RunnerAddress 静态 runner 列表项。
+type RunnerAddress struct {
+	Name     string `yaml:"name"`
+	Addr     string `yaml:"addr"`
+	Capacity int    `yaml:"capacity"`
 }
 
 type ServerConfig struct {
@@ -132,6 +149,29 @@ func Load(dataDir string) (*Config, error) {
 		cfg.LLM.DSHome = dataDir + "/dsh-home"
 	}
 	cfg.LLM.RuntimeDir = cfg.DSHRuntimeDir()
+
+	// runner（控制面 ↔ runner 拆分）
+	cfg.Runner.Token = os.Getenv("RUNNER_TOKEN")
+	if v := strMap(raw, "runner.token", ""); v != "" && cfg.Runner.Token == "" {
+		cfg.Runner.Token = v
+	}
+	cfg.Runner.HeartbeatMs = intMap(raw, "runner.heartbeat_ms", 5000)
+	cfg.Runner.ConnectTimeoutMs = intMap(raw, "runner.connect_timeout_ms", 5000)
+	cfg.Runner.RequestTimeoutMs = intMap(raw, "runner.request_timeout_ms", 15000)
+	if addrs, ok := dig(raw, "runner.addresses").([]interface{}); ok {
+		for _, a := range addrs {
+			if am, ok := a.(map[string]interface{}); ok {
+				ra := RunnerAddress{
+					Name:     strMap(am, "name", ""),
+					Addr:     strMap(am, "addr", ""),
+					Capacity: intMap(am, "capacity", 5),
+				}
+				if ra.Name != "" && ra.Addr != "" {
+					cfg.Runner.Addresses = append(cfg.Runner.Addresses, ra)
+				}
+			}
+		}
+	}
 
 	// 校验
 	if cfg.LLM.BaseURL == "" {

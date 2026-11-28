@@ -122,6 +122,16 @@ func (s *Store) migrate() error {
 			value TEXT NOT NULL,
 			note  TEXT
 		)`,
+		`CREATE TABLE IF NOT EXISTS runners (
+			id                TEXT PRIMARY KEY,
+			name              TEXT NOT NULL UNIQUE,
+			addr              TEXT NOT NULL,
+			capacity          INTEGER NOT NULL DEFAULT 5,
+			status            TEXT NOT NULL DEFAULT 'up',
+			last_heartbeat_ts INTEGER,
+			created_at        TEXT,
+			updated_at        TEXT
+		)`,
 	}
 	for _, d := range ddl {
 		if _, err := s.db.Exec(d); err != nil {
@@ -138,6 +148,14 @@ func (s *Store) migrate() error {
 	}
 	if !s.columnExists("task_logs", "start_ts") {
 		_, _ = s.db.Exec(`ALTER TABLE task_logs ADD COLUMN start_ts INTEGER`)
+	}
+
+	// 兼容旧库：控制面 ↔ runner 拆分，补 runner_id 列
+	if !s.columnExists("sessions", "runner_id") {
+		_, _ = s.db.Exec(`ALTER TABLE sessions ADD COLUMN runner_id TEXT`)
+	}
+	if !s.columnExists("task_logs", "runner_id") {
+		_, _ = s.db.Exec(`ALTER TABLE task_logs ADD COLUMN runner_id TEXT`)
 	}
 
 	// 迁移：把旧 task_logs.sdk_trace 搬到独立 sdk_traces 表。
@@ -559,12 +577,92 @@ func (s *Store) ClearTasks() error {
 	return err
 }
 
+// ── Runner ──
+
+type Runner struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Addr            string `json:"addr"`
+	Capacity        int    `json:"capacity"`
+	Status          string `json:"status"`
+	LastHeartbeatTs int64  `json:"last_heartbeat_ts"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+// SyncRunners 用静态列表同步 runners 表（INSERT OR REPLACE），返回同步后的全部 runner。
+func (s *Store) SyncRunners(runners []Runner) ([]Runner, error) {
+	for _, r := range runners {
+		now := time.Now().UnixMilli()
+		ts := timeFmt(now)
+		_, err := s.db.Exec(
+			`INSERT INTO runners (id, name, addr, capacity, status, last_heartbeat_ts, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 'up', NULL, ?, ?)
+			 ON CONFLICT(name) DO UPDATE SET
+			   addr = excluded.addr,
+			   capacity = excluded.capacity,
+			   updated_at = excluded.updated_at`,
+			r.ID, r.Name, r.Addr, r.Capacity, ts, now,
+		)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s.ListRunners()
+}
+
+// ListRunners 返回全部 runner（按 name 排序）。
+func (s *Store) ListRunners() ([]Runner, error) {
+	rows, err := s.db.Query(`SELECT id, name, addr, capacity, status,
+		COALESCE(last_heartbeat_ts,0), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM runners ORDER BY name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Runner
+	for rows.Next() {
+		var r Runner
+		if err := rows.Scan(&r.ID, &r.Name, &r.Addr, &r.Capacity, &r.Status, &r.LastHeartbeatTs, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// GetRunner 按 id 取 runner。
+func (s *Store) GetRunner(id string) (*Runner, error) {
+	row := s.db.QueryRow(`SELECT id, name, addr, capacity, status,
+		COALESCE(last_heartbeat_ts,0), COALESCE(created_at,''), COALESCE(updated_at,'')
+		FROM runners WHERE id = ?`, id)
+	var r Runner
+	err := row.Scan(&r.ID, &r.Name, &r.Addr, &r.Capacity, &r.Status, &r.LastHeartbeatTs, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &r, err
+}
+
+// HeartbeatRunner 更新 runner 心跳（status=up + 时间戳）。
+func (s *Store) HeartbeatRunner(id string) {
+	now := time.Now().UnixMilli()
+	_, _ = s.db.Exec("UPDATE runners SET status='up', last_heartbeat_ts=?, updated_at=? WHERE id=?", now, timeFmt(now), id)
+}
+
+// MarkRunnerDown 标记 runner 不可用。
+func (s *Store) MarkRunnerDown(id string) {
+	now := time.Now().UnixMilli()
+	_, _ = s.db.Exec("UPDATE runners SET status='down', updated_at=? WHERE id=?", timeFmt(now), id)
+}
+
 // ── Session ──
 
 type Session struct {
 	SessionID string `json:"session_id"`
 	LinkID    string `json:"linkid"`
 	Status    string `json:"status"`
+	RunnerID  string `json:"runner_id"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 	CreatedTs int64  `json:"created_ts"`
@@ -572,37 +670,44 @@ type Session struct {
 }
 
 func (s *Store) GetSessionByLinkid(linkID string) (*Session, error) {
-	row := s.db.QueryRow(`SELECT session_id, linkid, status,
+	row := s.db.QueryRow(`SELECT session_id, linkid, status, COALESCE(runner_id,''),
 		COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(created_ts,0), COALESCE(updated_ts,0)
 		FROM sessions WHERE linkid = ? AND status = 'active'`, linkID)
 	var sess Session
-	err := row.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs)
+	err := row.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.RunnerID, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	return &sess, err
 }
 
-func (s *Store) UpsertSession(sessionID, linkID string) error {
+// UpsertSession 写入或更新 session。runnerID 为空时保留已有 runner_id（复用场景不变）。
+func (s *Store) UpsertSession(sessionID, linkID string, runnerID ...string) error {
 	now := time.Now().UnixMilli()
 	ts := timeFmt(now)
+	rid := ""
+	if len(runnerID) > 0 {
+		rid = runnerID[0]
+	}
 	// 以 linkid 为唯一键：同一 linkid 复用会话时，无论旧行是 active 还是 closed，
 	// 都覆盖为当前新的 session_id，避免 UNIQUE(linkid) 冲突。
+	// runner_id 仅在显式传入时覆盖（新建/换 runner）；复用场景由调用方控制。
 	_, err := s.db.Exec(
-		`INSERT INTO sessions (session_id, linkid, status, created_at, updated_at, created_ts, updated_ts)
-		 VALUES (?, ?, 'active', ?, ?, ?, ?)
+		`INSERT INTO sessions (session_id, linkid, status, runner_id, created_at, updated_at, created_ts, updated_ts)
+		 VALUES (?, ?, 'active', ?, ?, ?, ?, ?)
 		 ON CONFLICT(linkid) DO UPDATE SET
 		   session_id = excluded.session_id,
 		   status = 'active',
+		   runner_id = CASE WHEN excluded.runner_id != '' THEN excluded.runner_id ELSE sessions.runner_id END,
 		   updated_at = excluded.updated_at,
 		   updated_ts = excluded.updated_ts`,
-		sessionID, linkID, ts, ts, now, now,
+		sessionID, linkID, rid, ts, ts, now, now,
 	)
 	return err
 }
 
 func (s *Store) ListAllSessions() ([]Session, error) {
-	rows, err := s.db.Query(`SELECT session_id, linkid, status,
+	rows, err := s.db.Query(`SELECT session_id, linkid, status, COALESCE(runner_id,''),
 		COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(created_ts,0), COALESCE(updated_ts,0)
 		FROM sessions ORDER BY updated_ts DESC`)
 	if err != nil {
@@ -612,7 +717,7 @@ func (s *Store) ListAllSessions() ([]Session, error) {
 	var out []Session
 	for rows.Next() {
 		var sess Session
-		if err := rows.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs); err != nil {
+		if err := rows.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.RunnerID, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs); err != nil {
 			continue
 		}
 		out = append(out, sess)
@@ -621,11 +726,11 @@ func (s *Store) ListAllSessions() ([]Session, error) {
 }
 
 func (s *Store) GetSession(sessionID string) (*Session, error) {
-	row := s.db.QueryRow(`SELECT session_id, linkid, status,
+	row := s.db.QueryRow(`SELECT session_id, linkid, status, COALESCE(runner_id,''),
 		COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(created_ts,0), COALESCE(updated_ts,0)
 		FROM sessions WHERE session_id = ?`, sessionID)
 	var sess Session
-	err := row.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs)
+	err := row.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.RunnerID, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1075,14 +1180,14 @@ func (s *Store) CleanupExpired(retentionDays int) (deletedTasks int, expiredSess
 		  AND task_id NOT IN (SELECT task_id FROM task_logs WHERE status IN ('pending', 'processing'))`, cutoffMs)
 
 	// 读过期 session（删除前先读出来方便外部清理磁盘）
-	rows, err := s.db.Query(`SELECT session_id, linkid, status,
+	rows, err := s.db.Query(`SELECT session_id, linkid, status, COALESCE(runner_id,''),
 		COALESCE(created_at,''), COALESCE(updated_at,''), COALESCE(created_ts,0), COALESCE(updated_ts,0)
 		FROM sessions WHERE updated_ts < ?`, cutoffMs)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var sess Session
-			if err := rows.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs); err != nil {
+			if err := rows.Scan(&sess.SessionID, &sess.LinkID, &sess.Status, &sess.RunnerID, &sess.CreatedAt, &sess.UpdatedAt, &sess.CreatedTs, &sess.UpdatedTs); err != nil {
 				continue
 			}
 			expiredSessions = append(expiredSessions, sess)

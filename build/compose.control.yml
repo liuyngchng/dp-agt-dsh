@@ -1,0 +1,35 @@
+# AI 数字员工 (dsh) — 控制面部署（单机，独立 compose 文件）
+#
+# 用法（在控制面服务器上）:
+#   docker compose -f build/compose.control.yml up -d
+#
+# 环境变量:
+#   IMAGE_TAG    镜像版本（默认 0.1.0）
+#   RUNNER_TOKEN 控制面↔runner 认证 token（必填）
+#   HOST_UID     宿主机用户 UID（默认 1000）
+#   HOST_GID     宿主机用户 GID（默认 1000）
+#   HOST_PORT    对外端口（默认 20003）
+
+services:
+  control:
+    image: dp-agt-dsh:${IMAGE_TAG:-0.1.0}
+    container_name: dp-agt-dsh-control
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["/app/dp-agt-dsh"]
+    environment:
+      DATA_DIR: /app/data
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?RUNNER_TOKEN 必须设置，请先 export RUNNER_TOKEN=xxx}
+    volumes:
+      - ../data:/app/data
+    ports:
+      - "${HOST_PORT:-20003}:20002"
+    networks:
+      - default
+      - llm_net
+    restart: unless-stopped
+
+# 控制面需要访问 runner（内网）与 LLM 网关（如 api-gate）等外部服务。
+# llm_net 为已存在的外部网络，用于容器名直连；多机部署用宿主机 IP 时该网络冗余、无副作用。
+networks:
+  llm_net:
+    external: true

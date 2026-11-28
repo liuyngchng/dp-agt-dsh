@@ -167,8 +167,9 @@ func BuildBusinessEnv(cfgVals map[string]string) map[string]string {
 	return env
 }
 
-// BuildClaudeMd 构建 CLAUDE.md 并把它写入工作目录
-func BuildClaudeMd(workDir string, s *store.Store, rawCfg map[string]interface{}, dataDir string) error {
+// BuildClaudeMdContent 构建 CLAUDE.md 内容（不落盘）。
+// 拆出内容生成，供控制面渲染派发内容、runner 落盘复用。
+func BuildClaudeMdContent(s *store.Store, rawCfg map[string]interface{}, dataDir string) string {
 	// 加载主模板
 	template := loadFile("claude-md.md")
 	if template == "" {
@@ -261,6 +262,12 @@ func BuildClaudeMd(workDir string, s *store.Store, rawCfg map[string]interface{}
 		template += b.String()
 	}
 
+	return template
+}
+
+// BuildClaudeMd 构建 CLAUDE.md 并把它写入工作目录
+func BuildClaudeMd(workDir string, s *store.Store, rawCfg map[string]interface{}, dataDir string) error {
+	template := BuildClaudeMdContent(s, rawCfg, dataDir)
 	return os.WriteFile(filepath.Join(workDir, "CLAUDE.md"), []byte(template), 0644)
 }
 
