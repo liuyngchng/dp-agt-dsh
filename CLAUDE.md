@@ -11,7 +11,7 @@
 - **人名**：一律用占位符（如 `张三`、`李四`、`某处理人`），不得写真实姓名。
 - **账号 / 域名前缀**：示例账号用虚构值，如 `exampleUser`；域名前缀用 `ptr` 之外的通用占位，不得暴露真实域前缀或 LDAP/AD 域名。
 - **内部系统标识**：网关名、模型名、接口地址等内部命名（如 `api-gate`、`deepseek-v4-pro`、`oa-server:8080`）仅出现在配置或必要的内部说明中，示例和对外文档里用 `{{占位符}}` 或 `example.com` 代替。
-- **Token / 密钥 / 密码**：只允许通过环境变量或 `prompt_config` 表（加密）引用，示例中只写 `$FILE_URL_TOKEN`、`$CALLBACK_TOKEN` 等变量名，绝不写死真实值。
+- **Token / 密钥 / 密码**：只允许通过环境变量或 `prompt_config` 表（加密）引用，示例中只写 `$DP_DOC_FILE_URL_AUTH`、`$DP_CALLBACK_AUTH` 等变量名，绝不写死真实值。
 - **日志输出**：打印配置、请求体时先脱敏（参考 `internal/store/store.go` 的 `maskValue()`、`internal/gateway/admin.go` 的 `maskIfPresent()`），请求体、文档内容等可能含真实单位/人名的内容，落到日志前要确认或脱敏。
 
 已存在仓库中的示例数据（`张三`、`某分公司-某部门`、`北京XX科技有限公司` 等）均已是脱敏占位符，修改时保持脱敏，不要替换成真实值。

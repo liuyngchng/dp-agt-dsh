@@ -254,7 +254,7 @@ func (e *Executor) buildLLMConfig(req RunRequest) config.LLMConfig {
 }
 
 // extraEnvFrom 从 RunRequest.Env 剔除由 harness.Client.Start 自己管理的环境变量，
-// 其余（DP_*、FILE_URL_TOKEN 等业务变量）作为额外 env 注入。
+// 其余（DP_*、DP_*_AUTH 等业务变量）作为额外 env 注入。
 func extraEnvFrom(env map[string]string) map[string]string {
 	out := make(map[string]string, len(env))
 	for k, v := range env {
