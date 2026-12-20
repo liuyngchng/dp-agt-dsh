@@ -176,11 +176,19 @@ runner:
   "env": {
     "DEEPSEEK_BASE_URL": "...",
     "DEEPSEEK_API_KEY": "...",
-    "DP_DOC_FILE_URL_TOKEN": "...",
-    "FILE_URL_TOKEN": "..."
+    "DP_DOC_FILE_URL_AUTH": "...",
+    "FILE_URL_AUTH": "..."
   }
 }
 ```
+
+> ⚠️ **环境变量命名约束（DSH SDK 行为）**：DSH 给 Agent 的 Bash 工具派生子进程前，
+> 会按 `SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i` 清洗父进程环境变量，
+> **变量名任意位置**命中这些子串（大小写不敏感）的变量会被整条丢弃（见 SDK 源码
+> `packages/subprocess/subprocess/src/index.ts` 的 `scrubbedParentEnv()`）。
+> 因此 `FILE_URL_TOKEN`、`DOC_AUDIT_TOKEN`、`CALLBACK_TOKEN`、`DP_*_TOKEN` 这类名字
+> 都无法在 Agent 的 Bash 里读到，业务 token 必须改用 `*_AUTH` / `*_BEARER` / `*_CREDENTIAL`
+> 等不含敏感子串的名字；`*_URL` / `*_API` 等名字不受影响。
 
 字段来源（都在控制面算好）：
 

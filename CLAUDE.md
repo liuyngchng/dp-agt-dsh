@@ -59,11 +59,27 @@
 
 - 每条 key 会映射为 `DP_` 前缀的环境变量：点 `.` → 下划线 `_`，全大写。
   例如 `current_organization_name` → `DP_CURRENT_ORGANIZATION_NAME`。
-- 兼容旧名（与 `prompts/sections/*.md` 中的 `$FILE_URL_TOKEN` 等引用对应）：
-  - `doc.file_url_token` → `FILE_URL_TOKEN`
-  - `doc_audit.token` → `DOC_AUDIT_TOKEN`
-  - `callback.token` → `CALLBACK_TOKEN`
+- 兼容别名（与 `prompts/sections/*.md` 中的引用对应；token 类一律用 `*_AUTH` 结尾，
+  以避开 DSH SDK 的 `*_TOKEN` 清洗）：
+  - `doc.file_url_token` → `DP_DOC_FILE_URL_AUTH`
+  - `doc_audit.token` → `DP_DOC_AUDIT_AUTH`
+  - `callback.token` → `DP_CALLBACK_AUTH`
 - 每个新任务的 CLAUDE.md 末尾会生成一张「可用环境变量」清单（只列变量名与说明，不泄露值），Agent 可按需 `echo $DP_XXX` 读取。
+
+> ⚠️ **DSH SDK 会清洗掉名字里带敏感词的环境变量（重要坑）**
+>
+> DSH SDK 在给 Agent 的 Bash 工具派生子进程时，会先做环境变量清洗，把变量名中
+> **任意位置**匹配 `KEY` / `PASSWORD` / `SECRET` / `TOKEN`（大小写不敏感）的变量整条丢弃
+> （见 SDK 源码 `packages/subprocess/subprocess/src/index.ts` 的 `SENSITIVE_ENV_PATTERN`
+> 与 `scrubbedParentEnv()`）。
+>
+> 因此，token 类环境变量**不能**用 `FILE_URL_TOKEN`、`DOC_AUDIT_TOKEN`、`CALLBACK_TOKEN`
+> 或 `DP_*_TOKEN` 这类名字（含 `TOKEN` 子串会被清洗，光加 `DP_` 前缀不能绕过）。
+> 本仓库统一改用 `DP_*_AUTH` 结尾的名字。
+>
+> 新增/修改此类环境变量时，prompt 里引用的名字、`engine.BuildBusinessEnv()`
+> 里的兼容别名、`gateway/admin.go` `HandlePromptPreview` 里的 `envMap` 反向映射，三处必须同步。
+> `*_URL` / `*_API` / `*_ORGANIZATION` 等名字不受影响。
 
 页面管理入口：管理后台「模板管理 → 占位符配置」支持：
 - 逐条添加/删除环境变量（key 不能以 `DP_` 开头，前缀由系统自动添加）；

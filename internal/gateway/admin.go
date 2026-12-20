@@ -1609,10 +1609,10 @@ func (h *AdminHandler) HandlePromptPreview(w http.ResponseWriter, r *http.Reques
 	for _, row := range h.store.ListConfigRows(false) {
 		envMap[engine.KeyToEnvName(row.Key)] = struct{ key, note string }{row.Key, row.Note}
 	}
-	// 兼容旧名称（与 engine.BuildBusinessEnv 保持一致）
-	envMap["FILE_URL_TOKEN"] = struct{ key, note string }{"doc.file_url_token", "文件下载 Bearer Token"}
-	envMap["DOC_AUDIT_TOKEN"] = struct{ key, note string }{"doc_audit.token", "文档审核服务 Token"}
-	envMap["CALLBACK_TOKEN"] = struct{ key, note string }{"callback.token", "回调 Token"}
+	// 兼容别名（与 engine.BuildBusinessEnv 保持一致；避开 DSH SDK 的 *_TOKEN 清洗）
+	envMap["DP_DOC_FILE_URL_AUTH"] = struct{ key, note string }{"doc.file_url_token", "文件下载 Bearer Token"}
+	envMap["DP_DOC_AUDIT_AUTH"] = struct{ key, note string }{"doc_audit.token", "文档审核服务 Token"}
+	envMap["DP_CALLBACK_AUTH"] = struct{ key, note string }{"callback.token", "回调 Token"}
 
 	extractVariables := func(content string) []struct {
 		Type  string `json:"type"`

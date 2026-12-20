@@ -1,6 +1,6 @@
 ## 工作流流转信息查询接口
 
-查询当前流程节点下，下一步可选的启动的收文工作流及其表单 ID相关信息。接口令牌通过环境变量 `FILE_URL_TOKEN` 提供。
+查询当前流程节点下，下一步可选的启动的收文工作流及其表单 ID相关信息。接口令牌通过环境变量 `DP_DOC_FILE_URL_AUTH` 提供。
 
 ```bash
 curl -s -k --noproxy '*' -w'\n' -G \
@@ -9,7 +9,7 @@ curl -s -k --noproxy '*' -w'\n' -G \
   --data-urlencode "userId=<处理人账号>" \
   -H 'Accept: application/json' \
   -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer ${FILE_URL_TOKEN}" | jq '.'
+  -H "Authorization: Bearer ${DP_DOC_FILE_URL_AUTH}" | jq '.'
 ```
 
 - `stepId`：当前流程节点 ID（如 `startReceiveWorkflow`）

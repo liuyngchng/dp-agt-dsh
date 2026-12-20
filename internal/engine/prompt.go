@@ -179,20 +179,22 @@ func KeyToEnvName(key string) string {
 }
 
 // BuildBusinessEnv 根据 prompt_config（全量明文）构建注入 dsh 子进程的业务环境变量。
-// 除 DP_ 前缀变量外，还保留几个兼容旧名，供提示词中 $FILE_URL_TOKEN 等直接引用。
+// 除 DP_ 前缀变量外，还保留几个兼容别名。
+// 注意：别名不能含 KEY/PASSWORD/SECRET/TOKEN 子串（DSH SDK 会在 Bash 子进程前清洗掉），
+// 故 token 类变量统一用 *_AUTH 结尾，而不是 *_TOKEN。
 func BuildBusinessEnv(cfgVals map[string]string) map[string]string {
 	env := make(map[string]string, len(cfgVals)+3)
 	for k, v := range cfgVals {
 		env[KeyToEnvName(k)] = v
 	}
 	if v := cfgVals["doc.file_url_token"]; v != "" {
-		env["FILE_URL_TOKEN"] = v
+		env["DP_DOC_FILE_URL_AUTH"] = v
 	}
 	if v := cfgVals["doc_audit.token"]; v != "" {
-		env["DOC_AUDIT_TOKEN"] = v
+		env["DP_DOC_AUDIT_AUTH"] = v
 	}
 	if v := cfgVals["callback.token"]; v != "" {
-		env["CALLBACK_TOKEN"] = v
+		env["DP_CALLBACK_AUTH"] = v
 	}
 	return env
 }

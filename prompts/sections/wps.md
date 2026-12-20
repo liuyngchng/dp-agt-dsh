@@ -3,14 +3,14 @@
 文件下载统一通过 WPS 接口：用 `file_id` 重新生成新的下载 URL，再用新 URL 下载。
 **不要直接使用请求 JSON 中的 `file_url`** —— 该地址可能已过期（预签名 `X-Amz-Expires` 通常只有 15 分钟），直接下载会 403。
 
-接口令牌通过环境变量 `FILE_URL_TOKEN` 提供，**不要在日志或屏幕上输出此 Token**。
+接口令牌通过环境变量 `DP_DOC_FILE_URL_AUTH` 提供，**不要在日志或屏幕上输出此 Token**。
 
 第一步，用 `file_id` 获取新的下载 URL：
 
 ```bash
 curl -s -k --noproxy '*' -w'\n' -X POST "${DP_DOC_RENEW_FILE_URL_API}" \
   -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer ${FILE_URL_TOKEN}" \
+  -H "Authorization: Bearer ${DP_DOC_FILE_URL_AUTH}" \
   -d '{"fileId": "<文件ID>", "getFileUrlType": "download"}' | jq -r '.data'
 ```
 
