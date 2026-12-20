@@ -66,6 +66,7 @@ type QueueItem struct {
 	Path       string
 	Iface      *store.AgentInterface
 	Body       map[string]interface{}
+	BodyJSON   string // 入站原始 JSON（保留 key 顺序，供 {{request.body}} 渲染用）
 	SessionKey string // 会话分组键值（提取自请求体）；空 = 不复用，每次新建
 	Title      string // 入队时按 display_field 提取的标题快照
 }
@@ -97,7 +98,7 @@ func (q *Queue) Dispatcher() *runner.Dispatcher {
 //
 //	code==0     → 入队成功，item 非 nil
 //	code==2002  → 队列已满，msg 含详情
-func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interface{}) (code int, msg string, item *QueueItem) {
+func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interface{}, bodyJSON string) (code int, msg string, item *QueueItem) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -112,7 +113,11 @@ func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interfac
 
 	// 2) 写入 DB + 入队
 	taskID := newUUID()
-	bodyJSON, _ := json.Marshal(body)
+	// request_body 直接存原始 JSON（保留 key 顺序），避免 map 重新 marshal 后字段被字典序排序。
+	if bodyJSON == "" {
+		b, _ := json.Marshal(body)
+		bodyJSON = string(b)
+	}
 
 	sessionKey := ExtractFieldValue(body, EffectiveSessionKeyPath(q.store, q.cfg.Sys.SessionKey))
 	title := ExtractFieldValue(body, EffectiveDisplayFieldPath(q.store, q.cfg.Sys.DisplayField))
@@ -128,7 +133,7 @@ func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interfac
 		Status:          store.StatusPending,
 		Title:           title,
 		SessionKey:      sessionKey,
-		RequestBody:     string(bodyJSON),
+		RequestBody:     bodyJSON,
 		RequestResponse: resp,
 		CreatedAt:       store.TimeNowFmt(),
 		CreatedTs:       store.TimeNowMs(),
@@ -150,7 +155,7 @@ func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interfac
 		}
 	}
 
-	item = &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body, SessionKey: sessionKey, Title: title}
+	item = &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body, BodyJSON: bodyJSON, SessionKey: sessionKey, Title: title}
 	q.pending = append(q.pending, item)
 
 	// 入队快照：记录提交瞬间的并发槽位占用，用于定位「排队中」是否由槽位满导致。
@@ -206,7 +211,7 @@ func (q *Queue) Enqueue(iface *store.AgentInterface, body map[string]interface{}
 		}
 	}
 
-	item := &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body, SessionKey: sessionKey, Title: title}
+	item := &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body, BodyJSON: string(bodyJSON), SessionKey: sessionKey, Title: title}
 	q.mu.Lock()
 	q.pending = append(q.pending, item)
 	q.mu.Unlock()
@@ -244,6 +249,7 @@ func (q *Queue) recoverOrphanedTasks() {
 					Path:       task.Path,
 					Iface:      iface,
 					Body:       body,
+					BodyJSON:   task.RequestBody,
 					SessionKey: task.SessionKey,
 					Title:      task.Title,
 				})
@@ -391,7 +397,7 @@ func (q *Queue) processItem(item *QueueItem) {
 	}
 
 	// 渲染
-	rendered := RenderPrompt(template, item.Body, taskID)
+	rendered := RenderPromptWithRawBody(template, item.Body, item.BodyJSON, taskID)
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"prompt": rendered})
 
 	// 查 session（复用上限：超过次数/天数则关闭旧会话，本次降级为新建）

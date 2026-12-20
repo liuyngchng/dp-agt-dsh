@@ -1,8 +1,10 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -38,9 +40,17 @@ func (h *ProcessHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 解析 body
+	// 解析 body；同时保留入站原始字节，供 {{request.body}} 渲染时保持 key 顺序。
+	rawBytes, err := io.ReadAll(r.Body)
+	r.Body.Close()
+	if err != nil || len(bytes.TrimSpace(rawBytes)) == 0 {
+		writeJSON(w, http.StatusBadRequest, resp(1001, "请求体不能为空", "", "", nil))
+		return
+	}
+	rawJSON := string(rawBytes)
+
 	var body map[string]interface{}
-	if err := readJSON(r, &body); err != nil || body == nil {
+	if err := json.Unmarshal(rawBytes, &body); err != nil || body == nil {
 		writeJSON(w, http.StatusBadRequest, resp(1001, "请求体不能为空", "", "", nil))
 		return
 	}
@@ -67,7 +77,7 @@ func (h *ProcessHandler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	// 原子地完成「队列上限检查 + 入队」，与 dp-agt 状态机一致：
 	// 同 session_key 不拒绝（pump 按分组串行），队列满时拒单。
-	code, msg, item := h.queue.TryEnqueue(iface, body)
+	code, msg, item := h.queue.TryEnqueue(iface, body, rawJSON)
 	switch code {
 	case 2002:
 		writeJSON(w, http.StatusServiceUnavailable, resp(2002, msg, "", linkID, nil))
@@ -525,15 +535,13 @@ func jsonFmt(v string) string {
 	if v == "" {
 		return ""
 	}
-	var parsed interface{}
-	if err := json.Unmarshal([]byte(v), &parsed); err != nil {
+	// 直接缩进美化，保留原始 key 顺序（json.Indent 只重排空白，不改字段顺序）。
+	// 不再 Unmarshal 成 map 再 Marshal：那样会按 Go map 的字典序重排 key。
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, []byte(v), "", "  "); err != nil {
 		return v
 	}
-	b, err := json.MarshalIndent(parsed, "", "  ")
-	if err != nil {
-		return v
-	}
-	return string(b)
+	return pretty.String()
 }
 
 func escHTML(s string) string {

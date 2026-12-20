@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -102,8 +103,18 @@ func InitPrompts(dataDir string) {
 	_ = list
 }
 
-// RenderPrompt 渲染提示词：替换 {{request.xxx}} 和 {{task_id}} 占位符
+// RenderPrompt 渲染提示词：替换 {{request.xxx}} 和 {{task_id}} 占位符。
+//
+// bodyJSON 是入站请求体的原始 JSON 字符串（保留 key 顺序），仅用于 {{request.body}}
+// 渲染时保留调用方字段顺序；为空时退回用 map 重新 marshal（recoverOrphanedTasks 等
+// 从 DB 反序列化的场景，此时顺序已不可恢复）。
 func RenderPrompt(template string, requestBody map[string]interface{}, taskID ...string) string {
+	return RenderPromptWithRawBody(template, requestBody, "", taskID...)
+}
+
+// RenderPromptWithRawBody 与 RenderPrompt 一致，但额外接收原始 JSON 字符串，
+// 使 {{request.body}} 展开时保留 key 顺序（json.Indent 只重排空白、不改 key 顺序）。
+func RenderPromptWithRawBody(template string, requestBody map[string]interface{}, bodyJSON string, taskID ...string) string {
 	result := template
 	if len(taskID) > 0 && taskID[0] != "" {
 		result = strings.ReplaceAll(result, "{{task_id}}", taskID[0])
@@ -114,6 +125,13 @@ func RenderPrompt(template string, requestBody map[string]interface{}, taskID ..
 		fieldPath := strings.TrimPrefix(inner, "request.")
 		var val interface{}
 		if fieldPath == "body" {
+			// 保留原始 key 顺序：优先用 bodyJSON 美化，退回 map marshal。
+			if bodyJSON != "" {
+				var pretty bytes.Buffer
+				if err := json.Indent(&pretty, []byte(bodyJSON), "", "  "); err == nil {
+					return pretty.String()
+				}
+			}
 			val = requestBody
 		} else {
 			val = dig(requestBody, fieldPath)
