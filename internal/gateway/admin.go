@@ -257,6 +257,7 @@ func (h *AdminHandler) HandleListInterfaces(w http.ResponseWriter, r *http.Reque
 			"path":       pf.Path,
 			"name":       pf.Name,
 			"filename":   pf.Filename,
+			"prompt":     pf.Content,
 			"updated_at": updated,
 		})
 	}

@@ -111,12 +111,14 @@ function toast(msg, type) {
 // ==== Modal helpers ====
 function closeTaskModal() { document.getElementById('taskModal').classList.remove('show'); }
 
-// ==== 访问路径 → 功能名 缓存（用于任务/审计表格的访问路径 tooltip） ====
+// ==== 访问路径 → 功能名 缓存（用于任务/审计表格的访问路径 tooltip + 只读预览） ====
 let _ifaceNameMap = {};
+let _ifaceList = [];
 function _setIfaceNameMap(list) {
     const m = {};
     (list || []).forEach(i => { if (i.path) m[i.path] = i.name || ''; });
     _ifaceNameMap = m;
+    _ifaceList = list || [];
 }
 async function refreshIfaceNameMap() {
     try {
@@ -194,20 +196,10 @@ async function refreshIfaceView() {
 
 // 按访问路径打开预览（先加载预览数据，再按 path 找到对应项）
 async function previewInterfaceByPath(path) {
-    try {
-        const res = await fetch(API + '/prompt-preview');
-        const json = await res.json();
-        const files = json.data?.previews || [];
-        window._promptPreviews = files;
-        const idx = files.findIndex(f => (f.file || '').replace(/\.md$/, '') === path);
-        if (idx >= 0) {
-            openPromptPreview(idx);
-        } else {
-            toast('未找到该路径的预览', 'error');
-        }
-    } catch (err) {
-        toast('加载预览失败: ' + err.message, 'error');
-    }
+    const iface = (_ifaceList || []).find(i => i.path === path);
+    if (!iface) return toast('未找到该访问路径对应的模板', 'error');
+    // 只读预览：仅显示渲染结果，隐藏编辑/源码切换按钮（访问路径入口）。
+    showPromptPreview(iface.path, iface.prompt || '', [], true);
 }
 
 // 模板管理：横向子 tab 切换
@@ -1176,6 +1168,7 @@ const MODAL_STACK = [
     { id: 'chatModal', close: closeChatModal },
     { id: 'traceModal', close: closeTraceModal },
     { id: 'auditDetailModal', close: closeAuditDetail },
+    { id: 'changePwdModal', close: closeChangePwd },
     { id: 'sessionFilesModal', close: closeSessionFiles },
     { id: 'sessionFilePreviewModal', close: closeSessionFilePreview },
     { id: 'promptPreviewModal', close: closePromptPreview },
@@ -1407,6 +1400,88 @@ async function doLogout() {
         window.location.href = '/login';
     }
 }
+
+// ==== 修改密码 ====
+function togglePwd(icon) {
+    const input = icon.parentElement.querySelector('input');
+    if (input.type === 'password') {
+        input.type = 'text';
+        icon.className = 'fas fa-eye-slash pwd-eye';
+    } else {
+        input.type = 'password';
+        icon.className = 'fas fa-eye pwd-eye';
+    }
+}
+
+function openChangePwd() {
+    document.getElementById('changePwdError').style.display = 'none';
+    document.getElementById('changePwdForm').reset();
+    document.getElementById('changePwdModal').classList.add('show');
+    document.getElementById('curPwd').focus();
+}
+
+function closeChangePwd() {
+    document.getElementById('changePwdModal').classList.remove('show');
+}
+
+function showChangePwdError(msg) {
+    const errDiv = document.getElementById('changePwdError');
+    errDiv.textContent = msg;
+    errDiv.style.display = 'block';
+}
+
+async function submitChangePwd(e) {
+    e.preventDefault();
+    const curPwd = document.getElementById('curPwd').value;
+    const newPwd = document.getElementById('newPwd').value;
+    const confirmPwd = document.getElementById('confirmPwd').value;
+
+    if (!curPwd || !newPwd || !confirmPwd) {
+        showChangePwdError('请填写完整信息');
+        return;
+    }
+    if (newPwd !== confirmPwd) {
+        showChangePwdError('两次输入的新密码不一致');
+        return;
+    }
+    if (newPwd.length < 15) {
+        showChangePwdError('密码长度至少 15 位');
+        return;
+    }
+    if (!/[a-zA-Z]/.test(newPwd) || !/[0-9]/.test(newPwd)) {
+        showChangePwdError('密码必须同时包含字母和数字');
+        return;
+    }
+
+    const btn = e.target.querySelector('button[type="submit"]');
+    const oldHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 修改中';
+    try {
+        const resp = await fetch('/api/inner/user/password', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ old_pwd: curPwd, new_pwd: newPwd })
+        });
+        const json = await resp.json();
+        if (resp.ok) {
+            toast('密码修改成功，请重新登录', 'success');
+            closeChangePwd();
+            // 改密会使旧 token 失效，跳转登录页重新登录
+            setTimeout(() => { window.location.href = '/login'; }, 800);
+        } else {
+            showChangePwdError(json.error || '修改失败');
+            btn.disabled = false;
+            btn.innerHTML = oldHtml;
+        }
+    } catch (err) {
+        showChangePwdError('网络错误: ' + err.message);
+        btn.disabled = false;
+        btn.innerHTML = oldHtml;
+    }
+}
+
+document.getElementById('changePwdForm').addEventListener('submit', submitChangePwd);
 
 // ==== 系统设置 ====
 async function loadSysConfig() {
@@ -2304,8 +2379,6 @@ async function loadSessions(page = 1) {
     const start = (_sessionsPage - 1) * SESSIONS_PAGE_SIZE;
     tbody.innerHTML = list.map((s, i) => {
         const sid = s.session_id || '';
-        const rowId = 'sess-row-' + i;
-        const expandId = 'sess-exp-' + i;
         const isActive = s.status === 'active';
         const chatBtn = isActive
             ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openChat('${escHtml(sid)}', '${escHtml(sid)}')" title="进入会话续聊" style="margin-right:4px;"><i class="fas fa-comment-dots"></i></button>`
@@ -2316,11 +2389,11 @@ async function loadSessions(page = 1) {
         const filesBtn = `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(sid)}', '${escHtml(sid)}')" title="浏览工作目录文件" style="margin-right:4px;"><i class="fas fa-folder-open"></i></button>`;
         return `<tr>
             <td class="col-seq">${start + i + 1}</td>
-            <td><span style="font-family:monospace;font-size:0.82rem;">${escHtml(sid)}</span></td>
-            <td>${isActive ? '<span class="badge badge-processing">活跃</span>' : '<span class="badge badge-cancelled">关闭</span>'}</td>
+            <td>${escHtml(sid)}</td>
+            <td>${isActive ? monitorStatusDot('#2e7d32', '活跃') : monitorStatusDot('#9e9e9e', '关闭')}</td>
             <td class="col-date">${fmtTs(s.created_at)}</td>
             <td class="col-date">${fmtTs(s.updated_at)}</td>
-            <td class="col-action" style="width:160px;">
+            <td class="col-action" style="width:140px;">
                 ${filesBtn}
                 ${chatBtn}
                 ${delBtn}
