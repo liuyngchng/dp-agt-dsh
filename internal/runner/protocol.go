@@ -51,8 +51,8 @@ type RunResult struct {
 
 // RunFrame 是 /run 响应流里的一帧。
 type RunFrame struct {
-	Type         string          `json:"type"`                   // session | msg | result
-	SessionID    string          `json:"session_id,omitempty"`   // type==session
+	Type         string          `json:"type"`                   // session | resume_gone | msg | result
+	SessionID    string          `json:"session_id,omitempty"`   // type==session / resume_gone
 	Notification json.RawMessage `json:"notification,omitempty"` // type==msg（原始 DSH notification）
 	Result       *RunResult      `json:"result,omitempty"`       // type==result
 }

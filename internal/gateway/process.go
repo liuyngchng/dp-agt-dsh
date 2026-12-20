@@ -65,14 +65,10 @@ func (h *ProcessHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 原子地完成「同 linkid 拒绝 + 队列上限检查 + 入队」，
-	// 与 dp-agt 状态机一致：同 linkid 不可并发、队列满时拒单，
-	// 所有检查在同一锁内完成，消除竞态窗口。
+	// 原子地完成「队列上限检查 + 入队」，与 dp-agt 状态机一致：
+	// 同 session_key 不拒绝（pump 按分组串行），队列满时拒单。
 	code, msg, item := h.queue.TryEnqueue(iface, body)
 	switch code {
-	case 2003:
-		writeJSON(w, http.StatusConflict, resp(2003, msg, "", linkID, nil))
-		return
 	case 2002:
 		writeJSON(w, http.StatusServiceUnavailable, resp(2002, msg, "", linkID, nil))
 		return

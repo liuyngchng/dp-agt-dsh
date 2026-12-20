@@ -17,20 +17,18 @@ import (
 )
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 任务队列状态机（与 dp-agt 完全对齐）
+// 任务队列状态机（与 dp-agt 对齐：session_key 分组串行 + 队列上限）
 //
-//  提交 ──→ 同 linkid 有 active 任务？ ──是──→ 拒绝 2003（不入队，不写 DB）
+//  提交 ──→ 队列上限 pending+running >= max_pending_tasks？ ──是──→ 拒绝 2002
 //   │               │否
-//   │   pending+running >= max_pending_tasks？ ──是──→ 拒绝 2002
-//   │               │否
-//   │         写入 DB（pending）+ 加入队列
+//   │         写入 DB（pending，含 session_key 快照）+ 加入队列
 //   │               │
-//   pump ──→ running < max_concurrent？ ──是──→ 出队 → running++ → processItem
+//   pump ──→ running < max_concurrent？ ──是──→ 出队 → 按 session_key 串行 → processItem
 //   │               │否
 //   │          等待（下一个 goroutine 完成时 pump 再次被调用）
 //
-// pending 只表示「并发槽位已满，等待执行」，不表示「等待同 linkid 的前序任务」。
-// 同一 linkid 同一时刻只允许一个 active 任务，提交侧直接拒绝，不排队。
+// 会话复用以 session_key（管理员配置字段）为键：同一 session_key 内任务串行执行
+// 保护 resume 不冲突；session_key 为空（不复用）的任务完全并发，仅受全局并发限制。
 // ═══════════════════════════════════════════════════════════════════════════
 
 // Queue 异步任务队列
@@ -41,6 +39,9 @@ type Queue struct {
 	mu      sync.Mutex
 	pending []*QueueItem
 	running int
+
+	// sessionChains 按 session_key 串行化：同分组任务排队顺序执行，避免 resume 冲突。
+	sessionChains map[string]chan struct{}
 
 	// dsMu 保护 ds 的懒启动/重建，避免并发任务同时启动多个 dsh 子进程。
 	dsMu sync.Mutex
@@ -55,8 +56,7 @@ type Queue struct {
 
 	// cancelRequested 记录「处理中」任务被管理员请求取消、但 ds.Run 尚未返回的标记。
 	// 取消落库延后到 processItem 中 ds.Run 返回后：若在 ds.Run 阻塞期间就改 DB 状态为
-	// cancelled，HasActiveByLinkid 会放行同 linkid 的新任务，而旧 session 尚未释放，
-	// 造成两个同 linkid 任务重叠。
+	// cancelled，HasActiveBySessionKey 会放行同分组的新任务，而旧 session 尚未释放。
 	cancelRequested sync.Map
 
 	// dispatcher 控制面侧 runner 调度器（可为 nil，表示无远端 runner，回退本进程执行）。
@@ -67,16 +67,19 @@ type Queue struct {
 }
 
 type QueueItem struct {
-	TaskID string
-	Path   string
-	Iface  *store.AgentInterface
-	Body   map[string]interface{}
+	TaskID     string
+	Path       string
+	Iface      *store.AgentInterface
+	Body       map[string]interface{}
+	SessionKey string // 会话分组键值（提取自请求体）；空 = 不复用，每次新建
+	Title      string // 入队时按 display_field 提取的标题快照
 }
 
 func NewQueue(cfg *config.Config, s *store.Store) *Queue {
 	q := &Queue{
-		cfg:   cfg,
-		store: s,
+		cfg:           cfg,
+		store:         s,
+		sessionChains: make(map[string]chan struct{}),
 	}
 	q.recoverOrphanedTasks()
 	return q
@@ -92,35 +95,32 @@ func (q *Queue) Dispatcher() *runner.Dispatcher {
 	return q.dispatcher
 }
 
-// TryEnqueue 原子地完成「同 linkid 拒绝 + 队列上限检查 + 写 DB + 入队」，
-// 不可拆分：HasActiveByLinkid 与 Enqueue 在同一锁内完成，消除竞态窗口。
+// TryEnqueue 原子地完成「队列上限检查 + 写 DB + 入队」。
+// 同 session_key 不拒绝，而是由 pump 按分组串行执行（对齐 dp-agt）。
 //
 // 返回值：
 //
 //	code==0     → 入队成功，item 非 nil
 //	code==2002  → 队列已满，msg 含详情
-//	code==2003  → 同 linkid 有未完成任务，msg 含详情
 func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interface{}) (code int, msg string, item *QueueItem) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	linkID, _ := body["linkid"].(string)
 
-	// 1) 同 linkid 有活跃任务 → 直接拒绝（与 dp-agt 一致）
-	if q.store.HasActiveByLinkid(linkID) {
-		return 2003, "该公文尚有任务正在处理中，请等待完成后再次提交", nil
-	}
-
-	// 2) 队列上限（pending + running）
+	// 1) 队列上限（pending + running）
 	maxPending := q.cfg.Sys.MaxPendingTasks
 	activeCount := q.running + len(q.pending)
 	if activeCount >= maxPending {
 		return 2002, "任务队列已满，当前任务数 " + itoa(activeCount) + "/" + itoa(maxPending) + "，请稍后重试", nil
 	}
 
-	// 3) 写入 DB + 入队
+	// 2) 写入 DB + 入队
 	taskID := newUUID()
 	bodyJSON, _ := json.Marshal(body)
+
+	sessionKey := ExtractFieldValue(body, EffectiveSessionKeyPath(q.store, q.cfg.Sys.SessionKey))
+	title := ExtractFieldValue(body, EffectiveDisplayFieldPath(q.store, q.cfg.Sys.DisplayField))
 
 	resp := fmt.Sprintf(`{"code":0,"timestamp":"%s","message":"success","task_id":"%s","linkid":"%s"}`,
 		store.TimeNowFmt(), taskID, linkID)
@@ -131,6 +131,8 @@ func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interfac
 		Path:            iface.Path,
 		InterfaceID:     iface.ID,
 		Status:          store.StatusPending,
+		Title:           title,
+		SessionKey:      sessionKey,
 		RequestBody:     string(bodyJSON),
 		RequestResponse: resp,
 		CreatedAt:       store.TimeNowFmt(),
@@ -139,25 +141,28 @@ func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interfac
 	_ = q.store.CreateTaskLog(t)
 
 	// 任务提交即创建/复用 session，保证「会话管理」「会话记录」对 pending 任务也立即可见。
-	if existing, _ := q.store.GetSessionByLinkid(linkID); existing != nil {
-		_ = q.store.TouchSession(existing.SessionID)
-		t.SessionID = existing.SessionID
-	} else {
-		sessionID := "s-" + taskID
-		_ = q.store.UpsertSession(sessionID, linkID)
-		t.SessionID = sessionID
-	}
-	if t.SessionID != "" {
-		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": t.SessionID})
+	if sessionKey != "" {
+		if existing, _ := q.store.GetSessionByKey(sessionKey); existing != nil {
+			_ = q.store.TouchSession(existing.SessionID)
+			t.SessionID = existing.SessionID
+		} else {
+			sessionID := "s-" + taskID
+			_ = q.store.UpsertSessionByKey(sessionID, sessionKey)
+			t.SessionID = sessionID
+		}
+		if t.SessionID != "" {
+			_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": t.SessionID})
+		}
 	}
 
-	item = &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body}
+	item = &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body, SessionKey: sessionKey, Title: title}
 	q.pending = append(q.pending, item)
 
 	// 入队快照：记录提交瞬间的并发槽位占用，用于定位「排队中」是否由槽位满导致。
 	slog.Info("enqueue_snapshot",
 		"task", taskID,
 		"link", linkID,
+		"session_key", sessionKey,
 		"running", q.running,
 		"pending", len(q.pending),
 		"max_concurrent_tasks", q.cfg.Sys.MaxConcurrentTasks,
@@ -166,12 +171,13 @@ func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interfac
 	return 0, "success", item
 }
 
-// Enqueue 兼容旧调用方的简单入队（不复核 HasActiveByLinkid/队列上限，
-// 仅用于 recoverOrphanedTasks 等内部场景）。
+// Enqueue 兼容旧调用方的简单入队（不复核队列上限，仅用于 recoverOrphanedTasks 等内部场景）。
 func (q *Queue) Enqueue(iface *store.AgentInterface, body map[string]interface{}) *QueueItem {
 	taskID := newUUID()
 	linkID, _ := body["linkid"].(string)
 	bodyJSON, _ := json.Marshal(body)
+	sessionKey := ExtractFieldValue(body, EffectiveSessionKeyPath(q.store, q.cfg.Sys.SessionKey))
+	title := ExtractFieldValue(body, EffectiveDisplayFieldPath(q.store, q.cfg.Sys.DisplayField))
 
 	resp := fmt.Sprintf(`{"code":0,"timestamp":"%s","message":"success","task_id":"%s","linkid":"%s"}`,
 		store.TimeNowFmt(), taskID, linkID)
@@ -182,6 +188,8 @@ func (q *Queue) Enqueue(iface *store.AgentInterface, body map[string]interface{}
 		Path:            iface.Path,
 		InterfaceID:     iface.ID,
 		Status:          store.StatusPending,
+		Title:           title,
+		SessionKey:      sessionKey,
 		RequestBody:     string(bodyJSON),
 		RequestResponse: resp,
 		CreatedAt:       store.TimeNowFmt(),
@@ -189,19 +197,21 @@ func (q *Queue) Enqueue(iface *store.AgentInterface, body map[string]interface{}
 	}
 	_ = q.store.CreateTaskLog(t)
 
-	if existing, _ := q.store.GetSessionByLinkid(linkID); existing != nil {
-		_ = q.store.TouchSession(existing.SessionID)
-		t.SessionID = existing.SessionID
-	} else {
-		sessionID := "s-" + taskID
-		_ = q.store.UpsertSession(sessionID, linkID)
-		t.SessionID = sessionID
-	}
-	if t.SessionID != "" {
-		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": t.SessionID})
+	if sessionKey != "" {
+		if existing, _ := q.store.GetSessionByKey(sessionKey); existing != nil {
+			_ = q.store.TouchSession(existing.SessionID)
+			t.SessionID = existing.SessionID
+		} else {
+			sessionID := "s-" + taskID
+			_ = q.store.UpsertSessionByKey(sessionID, sessionKey)
+			t.SessionID = sessionID
+		}
+		if t.SessionID != "" {
+			_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": t.SessionID})
+		}
 	}
 
-	item := &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body}
+	item := &QueueItem{TaskID: taskID, Path: iface.Path, Iface: iface, Body: body, SessionKey: sessionKey, Title: title}
 	q.mu.Lock()
 	q.pending = append(q.pending, item)
 	q.mu.Unlock()
@@ -235,10 +245,12 @@ func (q *Queue) recoverOrphanedTasks() {
 			var body map[string]interface{}
 			if json.Unmarshal([]byte(task.RequestBody), &body) == nil {
 				q.pending = append(q.pending, &QueueItem{
-					TaskID: task.TaskID,
-					Path:   task.Path,
-					Iface:  iface,
-					Body:   body,
+					TaskID:     task.TaskID,
+					Path:       task.Path,
+					Iface:      iface,
+					Body:       body,
+					SessionKey: task.SessionKey,
+					Title:      task.Title,
 				})
 				resumed++
 			} else {
@@ -274,8 +286,7 @@ func (q *Queue) Pump() {
 }
 
 // pump 消费 pending 队列，受 max_concurrent_tasks 限制。
-// 不同 linkid 之间可以并发；同一 linkid 的并发由提交侧 HasActiveByLinkid 保证。
-// 不再使用 linkChains 串行化——提交侧已阻止同 linkid 并发入队。
+// 同一 session_key 内串行执行（保护 resume 不冲突）；不同 session_key 与空 session_key 可并发。
 func (q *Queue) pump() {
 	maxConc := q.cfg.Sys.MaxConcurrentTasks
 
@@ -290,13 +301,17 @@ func (q *Queue) pump() {
 
 		go func(it *QueueItem) {
 			defer q.inflight.Delete(it.TaskID)
+			defer func() {
+				q.mu.Lock()
+				q.running--
+				q.mu.Unlock()
+				q.pump()
+			}()
 
+			// per-session_key 串行化：同分组任务排队顺序执行。
+			release := q.acquireSessionChain(it.SessionKey)
+			defer release()
 			q.processItem(it)
-
-			q.mu.Lock()
-			q.running--
-			q.mu.Unlock()
-			q.pump()
 		}(item)
 
 		q.mu.Lock()
@@ -317,6 +332,35 @@ func (q *Queue) pump() {
 			"max_pending_tasks", q.cfg.Sys.MaxPendingTasks)
 	}
 	q.mu.Unlock()
+}
+
+// acquireSessionChain 等待本 session_key 的前序任务结束，返回释放函数。
+// session_key 为空时返回 no-op（不串行）。必须成对调用（defer release()）。
+func (q *Queue) acquireSessionChain(sessionKey string) (release func()) {
+	if sessionKey == "" {
+		return func() {}
+	}
+	q.mu.Lock()
+	prev, ok := q.sessionChains[sessionKey]
+	ch := make(chan struct{})
+	q.sessionChains[sessionKey] = ch
+	q.mu.Unlock()
+
+	if ok {
+		<-prev // 等待前序任务释放
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			close(ch)
+			// 若链头仍是自己，则清理（下个任务会重建）。
+			q.mu.Lock()
+			if cur, exists := q.sessionChains[sessionKey]; exists && cur == ch {
+				delete(q.sessionChains, sessionKey)
+			}
+			q.mu.Unlock()
+		})
+	}
 }
 
 func (q *Queue) processItem(item *QueueItem) {
@@ -355,13 +399,26 @@ func (q *Queue) processItem(item *QueueItem) {
 	rendered := RenderPrompt(template, item.Body, taskID)
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"prompt": rendered})
 
-	// 查 session
-	existingSession, _ := q.store.GetSessionByLinkid(linkID)
+	// 查 session（复用上限：超过次数/天数则关闭旧会话，本次降级为新建）
+	existingSession, _ := q.store.GetSessionByKey(item.SessionKey)
 	var resumeID string
 	if existingSession != nil {
-		resumeID = existingSession.SessionID
-		// 有新任务命中该 session 时刷新「更新时间」，避免被定期清理误删
-		q.store.TouchSession(resumeID)
+		overResume := q.cfg.Sys.SessionMaxResume > 0 && existingSession.ResumeCount >= q.cfg.Sys.SessionMaxResume
+		overAge := q.cfg.Sys.SessionMaxAgeDays > 0 && existingSession.CreatedTs > 0 &&
+			store.TimeNowMs()-existingSession.CreatedTs >= int64(q.cfg.Sys.SessionMaxAgeDays*24*3600*1000)
+		if overResume || overAge {
+			q.store.CloseSession(existingSession.SessionID)
+			slog.Info("session_limit_reached_create_new",
+				"task", taskID, "link", linkID, "session", existingSession.SessionID, "session_key", item.SessionKey,
+				"resume_count", existingSession.ResumeCount,
+				"max_resume", q.cfg.Sys.SessionMaxResume,
+				"max_age_days", q.cfg.Sys.SessionMaxAgeDays)
+			existingSession = nil
+		} else {
+			resumeID = existingSession.SessionID
+			// 有新任务命中该 session 时刷新「更新时间」，避免被定期清理误删
+			q.store.TouchSession(resumeID)
+		}
 	}
 
 	sessionID := resumeID
@@ -393,7 +450,7 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 	}
 
 	// 派发前先落 session + runner_id（session 亲和需要）。
-	_ = q.store.UpsertSession(sessionID, linkID, selected.ID)
+	_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey, selected.ID)
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
 		"session_id": sessionID,
 		"runner_id":  selected.ID,
@@ -428,14 +485,44 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 	var allEvents []harness.SessionEvent
 	var finalResult *runner.RunResult
 
+	// 滑动超时：连续 timeout_ms 未收到任何帧则中断（对齐 dp-agt 的滑动超时语义）。
+	hardTimeout := time.Duration(q.cfg.LLM.TimeoutMs) * time.Millisecond
+	var timeoutTimer *time.Timer
+	var timeoutCh <-chan time.Time
+	resetTimeout := func() {
+		if hardTimeout <= 0 {
+			return
+		}
+		if timeoutTimer == nil {
+			timeoutTimer = time.NewTimer(hardTimeout)
+			timeoutCh = timeoutTimer.C
+		} else {
+			if !timeoutTimer.Stop() {
+				select {
+				case <-timeoutTimer.C:
+				default:
+				}
+			}
+			timeoutTimer.Reset(hardTimeout)
+		}
+	}
+	timeoutFired := false
+	resetTimeout()
+
 	done := make(chan struct{})
 	abort := q.dispatcher.StreamRun(selected.Addr, req, func(frame runner.RunFrame) {
+		resetTimeout()
 		switch frame.Type {
 		case "session":
 			if frame.SessionID != "" {
 				sessionID = frame.SessionID
-				_ = q.store.UpsertSession(sessionID, linkID, selected.ID)
+				_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey, selected.ID)
 				_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
+			}
+		case "resume_gone":
+			// runner 侧 session 已丢失，关闭 DB 记录；本次由 runner 降级为新建继续。
+			if frame.SessionID != "" {
+				_ = q.store.CloseSession(frame.SessionID)
 			}
 		case "msg":
 			var n harness.Notification
@@ -461,12 +548,20 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 		close(done)
 	})
 
-	// 等待收尾；同时监听取消请求。
+	// 等待收尾；同时监听取消请求与滑动超时。
 	select {
 	case <-done:
 	case <-q.cancelNotify(taskID):
 		abort()
 		<-done
+	case <-timeoutCh:
+		timeoutFired = true
+		slog.Warn("task_sdk_timeout_force_abort", "task", taskID, "link", linkID, "timeout_ms", q.cfg.LLM.TimeoutMs)
+		abort()
+		<-done
+	}
+	if timeoutTimer != nil {
+		timeoutTimer.Stop()
 	}
 
 	// 落库收尾。
@@ -484,6 +579,21 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 		})
 		PublishStream(sessionID, harness.Notification{Method: "end"})
 		slog.Info("task cancelled", "task", taskID, "link", linkID)
+		return
+	}
+
+	// SDK 超时：记为 failed
+	if timeoutFired {
+		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
+			"status":        string(store.StatusFailed),
+			"session_id":    sessionID,
+			"sdk_output":    "",
+			"error_message": fmt.Sprintf("SDK 无活动超时（连续 %dms 未收到任何消息），已强制中断", q.cfg.LLM.TimeoutMs),
+			"finished_at":   store.TimeNowFmt(),
+			"finished_ts":   store.TimeNowMs(),
+		})
+		PublishStream(sessionID, harness.Notification{Method: "end"})
+		slog.Error("task_sdk_timeout_failed", "task", taskID, "link", linkID, "timeout_ms", q.cfg.LLM.TimeoutMs)
 		return
 	}
 
@@ -514,7 +624,7 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 		return
 	}
 
-	_ = q.store.UpsertSession(sessionID, linkID, selected.ID)
+	_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey, selected.ID)
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
 		"session_id":  sessionID,
 		"sdk_output":  finalResult.FinalResponse,
@@ -558,7 +668,7 @@ func (q *Queue) buildRunnerEnv() map[string]string {
 func (q *Queue) processItemLocal(item *QueueItem, linkID, sessionID, resumeID, rendered string) {
 	taskID := item.TaskID
 
-	_ = q.store.UpsertSession(sessionID, linkID)
+	_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
 
 	// 创建/复用 workdir（按 sessionID 命名，位于 runtime/tasks，不落在 data/ 挂载卷内）
@@ -590,7 +700,7 @@ func (q *Queue) processItemLocal(item *QueueItem, linkID, sessionID, resumeID, r
 		if err := ds.ResumeSession(resumeID); err != nil {
 			slog.Warn("resume failed, starting fresh", "session", resumeID, "err", err)
 			sessionID = "s-" + taskID
-			_ = q.store.UpsertSession(sessionID, linkID)
+			_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
 			_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
 		}
 	} else {
@@ -600,7 +710,7 @@ func (q *Queue) processItemLocal(item *QueueItem, linkID, sessionID, resumeID, r
 			slog.Warn("session/new failed, falling back to prompt-time create", "session", sessionID, "err", err)
 		} else {
 			sessionID = realID
-			_ = q.store.UpsertSession(sessionID, linkID)
+			_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
 			_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
 		}
 	}
@@ -630,30 +740,100 @@ func (q *Queue) processItemLocal(item *QueueItem, linkID, sessionID, resumeID, r
 
 	var allEvents []harness.SessionEvent
 	var lastPersist time.Time
+	var result *harness.RunResult
 
-	result, err := ds.Run(sessionID, rendered, func(n harness.Notification) {
-		PublishStream(sessionID, n)
+	// 滑动超时：连续 timeout_ms 无任何通知则中断（对齐 dp-agt 语义）。
+	hardTimeout := time.Duration(q.cfg.LLM.TimeoutMs) * time.Millisecond
+	var localTimeoutCh chan struct{}
+	if hardTimeout > 0 {
+		localTimeoutCh = make(chan struct{})
+		var mu sync.Mutex
+		var timer *time.Timer
+		stopTimer := func() {
+			mu.Lock()
+			if timer != nil {
+				timer.Stop()
+			}
+			mu.Unlock()
+		}
+		resetLocal := func() {
+			mu.Lock()
+			if timer != nil {
+				timer.Stop()
+			}
+			timer = time.AfterFunc(hardTimeout, func() {
+				_ = ds.CancelSession(sessionID)
+				close(localTimeoutCh)
+			})
+			mu.Unlock()
+		}
+		resetLocal()
+		defer stopTimer()
 
-		if n.Method == "session.event" {
-			if ev, ok := n.Payload["event"].(map[string]interface{}); ok {
-				allEvents = append(allEvents, harness.SessionEvent{
-					Type: getStr(ev, "type"),
-					Data: getMap(ev, "data"),
-					Time: getInt64(ev, "time"),
-				})
-				if time.Since(lastPersist) >= time.Second {
-					if trace, err := json.Marshal(allEvents); err == nil {
-						_ = q.store.UpsertSdkTrace(taskID, string(trace))
+		runDone := make(chan struct{})
+		var runResult *harness.RunResult
+		var runErr error
+		go func() {
+			runResult, runErr = ds.Run(sessionID, rendered, func(n harness.Notification) {
+				resetLocal()
+				PublishStream(sessionID, n)
+				if n.Method == "session.event" {
+					if ev, ok := n.Payload["event"].(map[string]interface{}); ok {
+						allEvents = append(allEvents, harness.SessionEvent{
+							Type: getStr(ev, "type"),
+							Data: getMap(ev, "data"),
+							Time: getInt64(ev, "time"),
+						})
+						if time.Since(lastPersist) >= time.Second {
+							if trace, err := json.Marshal(allEvents); err == nil {
+								_ = q.store.UpsertSdkTrace(taskID, string(trace))
+							}
+							lastPersist = time.Now()
+						}
 					}
-					lastPersist = time.Now()
 				}
+			})
+			close(runDone)
+		}()
+
+		select {
+		case <-runDone:
+			result = runResult
+			err = runErr
+		case <-localTimeoutCh:
+			// 看门狗触发：等待 Run 返回（CancelSession 应尽快结束），取回结果。
+			<-runDone
+			result = runResult
+			err = runErr
+			if err == nil {
+				err = fmt.Errorf("SDK 无活动超时（连续 %dms 未收到任何消息），已强制中断", q.cfg.LLM.TimeoutMs)
 			}
 		}
-	})
+	} else {
+		result, err = ds.Run(sessionID, rendered, func(n harness.Notification) {
+			PublishStream(sessionID, n)
+
+			if n.Method == "session.event" {
+				if ev, ok := n.Payload["event"].(map[string]interface{}); ok {
+					allEvents = append(allEvents, harness.SessionEvent{
+						Type: getStr(ev, "type"),
+						Data: getMap(ev, "data"),
+						Time: getInt64(ev, "time"),
+					})
+					if time.Since(lastPersist) >= time.Second {
+						if trace, err := json.Marshal(allEvents); err == nil {
+							_ = q.store.UpsertSdkTrace(taskID, string(trace))
+						}
+						lastPersist = time.Now()
+					}
+				}
+			}
+		})
+	}
 
 	// 检查任务是否在运行期间被管理员取消。
 	// 取消标记来自内存 cancelRequested（CancelTask 置位），而非 DB 状态：
-	// 取消期间 DB 仍需保持 processing，否则 HasActiveByLinkid 会放行同 linkid 新任务。
+	// 取消期间 DB 仍需保持 processing，避免同 session_key 串行链被错误放行。
 	if _, ok := q.cancelRequested.Load(taskID); ok {
 		trace, _ := json.Marshal(allEvents)
 		_ = q.store.UpsertSdkTrace(taskID, string(trace))
@@ -687,7 +867,7 @@ func (q *Queue) processItemLocal(item *QueueItem, linkID, sessionID, resumeID, r
 	}
 
 	// 成功
-	_ = q.store.UpsertSession(sessionID, linkID)
+	_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
 	trace, _ := json.Marshal(result.Events)
 	_ = q.store.UpsertSdkTrace(taskID, string(trace))
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
@@ -865,7 +1045,7 @@ func (q *Queue) GetPendingCount() int {
 func (q *Queue) CancelTask(taskID string) string {
 	// 1) 处理中的任务：置取消标记并中断 SDK（远端走 runner /cancel，本地走 ds.CancelSession）。
 	// 不立即写 DB 为 cancelled——那样会在 ds.Run 尚未返回、session 尚未释放前就
-	// 让 HasActiveByLinkid 放行同 linkid 的新任务，造成重叠。真正的 cancelled 落库
+	// 让同 session_key 的新任务进入执行，造成重叠。真正的 cancelled 落库
 	// 在 processItem 里 ds.Run 返回后完成。
 	if sessionID, ok := q.runningSessions.Load(taskID); ok {
 		q.cancelRequested.Store(taskID, true)

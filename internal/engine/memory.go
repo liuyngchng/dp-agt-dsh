@@ -123,6 +123,25 @@ func DeleteMemory(dataDir, filename string) bool {
 	return true
 }
 
+// ReadAllMemories 读取全部记忆文件内容（用于控制面 → runner 全量同步），返回 文件名 → 内容。
+func ReadAllMemories(dataDir string) map[string]string {
+	out := make(map[string]string)
+	dir := MemoryDir(dataDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, entry.Name())); err == nil {
+			out[entry.Name()] = string(data)
+		}
+	}
+	return out
+}
+
 // sanitizeMemoryFilename 仅保留 basename，拒绝路径穿越，且必须以 .md 结尾
 func sanitizeMemoryFilename(filename string) string {
 	base := filepath.Base(strings.ReplaceAll(filename, "\\", "/"))

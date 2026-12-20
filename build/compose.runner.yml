@@ -3,34 +3,60 @@
 # 用法（在 runner 服务器上）:
 #   docker compose -f build/compose.runner.yml up -d
 #
+# ⚠ 推荐改用 ./build/deploy.sh up runner 启动：它会预创建 bind mount 源目录
+#   （data/）并 chown 为 HOST_UID，避免目录不存在时 Docker 以 root 自动创建、
+#   容器内非 root 用户写入报 EACCES。
+#
 # 环境变量:
 #   IMAGE_TAG       镜像版本（默认 0.1.0）
 #   RUNNER_TOKEN    控制面↔runner 认证 token（必填，与控制面一致）
 #   HOST_UID        宿主机用户 UID（默认 1000）
 #   HOST_GID        宿主机用户 GID（默认 1000）
-#   RUNNER_PORT     runner 监听端口（默认 21001；多 runner 可分别设 21001 / 21002）
+#   RUNNER_PORT     runner 监听端口（默认 31001；多 runner 可分别设 31001 / 31002）
 #   RUNNER_MAX_CONCURRENT  单 runner 最大并发任务数（默认 5）
-#   RUNNER_USE_HTTPS       是否 HTTPS（默认 1；与主服务一致，复用 deploy/certs）
+#   RUNNER_USE_HTTPS       是否 HTTPS（默认 1；复用 deploy/certs）
+#   RUNNER_CONTAINER_NAME  runner 容器名（默认 dp-agt-dsh-runner）
+
+# ── 遥测/公有云域名屏蔽（私有部署，全部指向 127.0.0.1） ──
+x-extra-hosts: &extra-hosts
+  - "api.anthropic.com:127.0.0.1"
+  - "api-staging.anthropic.com:127.0.0.1"
+  - "anthropic.com:127.0.0.1"
+  - "claude.ai:127.0.0.1"
+  - "claude.com:127.0.0.1"
+  - "platform.claude.com:127.0.0.1"
+  - "api.datadoghq.com:127.0.0.1"
+  - "browser-intake-us5-datadoghq.com:127.0.0.1"
+  - "mcp.amplitude.com:127.0.0.1"
+  - "mcp.intercom.com:127.0.0.1"
+  - "mcp.sentry.dev:127.0.0.1"
+  - "telemetry.googleapis.com:127.0.0.1"
 
 services:
   runner:
     image: dp-agt-dsh:${IMAGE_TAG:-0.1.0}
+    container_name: ${RUNNER_CONTAINER_NAME:-dp-agt-dsh-runner}
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     command: ["/app/runner"]
     environment:
       RUNTIME_DIR: /app/runtime
-      RUNNER_PORT: ${RUNNER_PORT:-21001}
+      RUNNER_PORT: ${RUNNER_PORT:-31001}
       RUNNER_MAX_CONCURRENT: ${RUNNER_MAX_CONCURRENT:-5}
       RUNNER_TOKEN: ${RUNNER_TOKEN:?RUNNER_TOKEN 必须设置，请先 export RUNNER_TOKEN=xxx}
       RUNNER_USE_HTTPS: ${RUNNER_USE_HTTPS:-1}
+      # 记忆库落盘目录：控制面经 /sync-memory 推送到此处，供 Agent 按 CLAUDE.md 索引 Read。
+      MEMORY_DIR: /app/data/memory
     volumes:
       # 会话历史持久化（DSH 的 session.v4.jsonl.zstd 落盘目录）。
-      # 挂载后 runner 重建仍能 resume 同一 linkid 的会话；不挂载则重启即丢、resume 降级新建。
+      # 挂载后 runner 重建仍能 resume 同一会话；不挂载则重启即丢、resume 降级新建。
       - ../data/runner-home:/app/runtime/dsh-home
-      # 日志（可选）
+      # 日志
       - ../data/logs:/app/runtime/logs
+      # 记忆库：控制面全量同步到 runner 本地 /app/data/memory/。
+      - ../data/memory:/app/data/memory
     ports:
-      - "${RUNNER_PORT:-21001}:${RUNNER_PORT:-21001}"
+      - "${RUNNER_PORT:-31001}:${RUNNER_PORT:-31001}"
+    extra_hosts: *extra-hosts
     networks:
       - default
       - llm_net

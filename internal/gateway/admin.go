@@ -26,13 +26,14 @@ import (
 )
 
 type AdminHandler struct {
-	cfg   *config.Config
-	store *store.Store
-	queue *engine.Queue
+	cfg       *config.Config
+	store     *store.Store
+	queue     *engine.Queue
+	startedAt time.Time
 }
 
 func NewAdminHandler(cfg *config.Config, s *store.Store, q *engine.Queue) *AdminHandler {
-	return &AdminHandler{cfg: cfg, store: s, queue: q}
+	return &AdminHandler{cfg: cfg, store: s, queue: q, startedAt: time.Now()}
 }
 
 // sessionWorkDir 返回某 session 的工作目录（与会话管理、任务处理保持一致）
@@ -124,6 +125,7 @@ func (h *AdminHandler) HandleNav(w http.ResponseWriter, r *http.Request) {
 	if isAdmin {
 		tabs = append(tabs,
 			tab{"sessions", "fa-comments", "会话管理"},
+			tab{"monitor", "fa-heartbeat", "运行监控"},
 			tab{"sys", "fa-sliders-h", "系统设置"},
 			tab{"users", "fa-users", "用户管理"},
 		)
@@ -146,8 +148,45 @@ func (h *AdminHandler) HandleServerInfo(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 0, "data": map[string]interface{}{
 		"host": host,
-		"port": h.cfg.Server.SelfPort,
+		"port": h.cfg.Server.Port,
 	}})
+}
+
+// HandleMonitor 运行监控：队列状态 + runner 状态。
+func (h *AdminHandler) HandleMonitor(w http.ResponseWriter, r *http.Request) {
+	mode := "local"
+	var runners interface{} = []interface{}{}
+	if d := h.queue.Dispatcher(); d != nil {
+		if d.HasRemoteRunners() {
+			mode = "cluster"
+		}
+		runners = d.ListRunnerOverview()
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 0, "data": map[string]interface{}{
+		"mode": mode,
+		"queue": map[string]interface{}{
+			"running":        h.queue.GetRunningCount(),
+			"pending":        h.queue.GetPendingCount(),
+			"max_concurrent": h.cfg.Sys.MaxConcurrentTasks,
+			"max_pending":    h.cfg.Sys.MaxPendingTasks,
+		},
+		"runner": map[string]interface{}{
+			"heartbeat_ms": h.cfg.Runner.HeartbeatMs,
+		},
+		"control_uptime_ms": time.Since(h.startedAt).Milliseconds(),
+		"runners":           runners,
+	}})
+}
+
+// HandlePromptRefresh 刷新提示词内存缓存并同步访问路径表。
+func (h *AdminHandler) HandlePromptRefresh(w http.ResponseWriter, r *http.Request) {
+	engine.InitPrompts(h.cfg.Sys.DataDir)
+	promptFiles, _ := engine.ScanPromptsDir(h.cfg.Sys.DataDir)
+	for _, pf := range promptFiles {
+		_ = h.store.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "")
+	}
+	slog.Info("prompt_cache_refreshed", "count", len(promptFiles))
+	writeJSON(w, http.StatusOK, resp(0, "提示词缓存已刷新", "", "", map[string]interface{}{"count": len(promptFiles)}))
 }
 
 // ── 接口管理 ──
@@ -785,11 +824,19 @@ func (h *AdminHandler) HandleSysConfig(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "AI 数字员工"
 	}
+	sessionKey := h.store.GetConfig("sys.session_key")
+	if sessionKey == "" {
+		sessionKey = h.cfg.Sys.SessionKey
+	}
+	displayField := h.store.GetConfig("sys.display_field")
+	if displayField == "" {
+		displayField = h.cfg.Sys.DisplayField
+	}
 	// token 已哈希存储，不再回传哈希值，仅告知是否已配置
 	hasToken := h.store.GetConfig("api_auth_token") != ""
 	authEnabled := h.store.GetConfig("api_auth_enabled") == "1"
 	writeJSON(w, 200, map[string]interface{}{"code": 0, "data": map[string]interface{}{
-		"sys": map[string]interface{}{"name": name},
+		"sys": map[string]interface{}{"name": name, "session_key": sessionKey, "display_field": displayField},
 		"api": map[string]interface{}{
 			"auth_enabled": authEnabled,
 			"auth_token":   "", // 不回传 token/哈希
@@ -801,7 +848,9 @@ func (h *AdminHandler) HandleSysConfig(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandler) HandleSysConfigSave(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Sys struct {
-			Name string `json:"name"`
+			Name         string `json:"name"`
+			SessionKey   string `json:"session_key"`
+			DisplayField string `json:"display_field"`
 		} `json:"sys"`
 		API struct {
 			AuthEnabled bool   `json:"auth_enabled"`
@@ -814,6 +863,16 @@ func (h *AdminHandler) HandleSysConfigSave(w http.ResponseWriter, r *http.Reques
 	}
 	if body.Sys.Name != "" {
 		_ = h.store.SetConfig("sys.name", strings.TrimSpace(body.Sys.Name), "系统名称")
+	}
+	if body.Sys.SessionKey != "" {
+		_ = h.store.SetConfig("sys.session_key", strings.TrimSpace(body.Sys.SessionKey), "会话分组依据字段（JSON 根路径）")
+	} else {
+		_ = h.store.DelConfig("sys.session_key")
+	}
+	if body.Sys.DisplayField != "" {
+		_ = h.store.SetConfig("sys.display_field", strings.TrimSpace(body.Sys.DisplayField), "任务展示字段（JSON 根路径）")
+	} else {
+		_ = h.store.DelConfig("sys.display_field")
 	}
 	if strings.TrimSpace(body.API.AuthToken) != "" {
 		// 仅存 SHA-256 哈希，不落明文
@@ -1733,6 +1792,7 @@ func (h *AdminHandler) HandleMemoryUpload(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 400, resp(1001, "没有有效的文件", "", "", nil))
 		return
 	}
+	h.syncMemoryToRunners()
 	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{"files": uploaded, "total": len(uploaded)}))
 }
 
@@ -1742,7 +1802,64 @@ func (h *AdminHandler) HandleMemoryDelete(w http.ResponseWriter, r *http.Request
 		writeJSON(w, 404, resp(1001, "记忆文件不存在", "", "", nil))
 		return
 	}
+	h.syncMemoryToRunners()
 	writeJSON(w, 200, resp(0, "已删除", "", "", nil))
+}
+
+// HandleMemoryClear 清空全部记忆文件。
+func (h *AdminHandler) HandleMemoryClear(w http.ResponseWriter, r *http.Request) {
+	items := engine.ListMemories(h.cfg.Sys.DataDir)
+	deleted := 0
+	for _, it := range items {
+		if engine.DeleteMemory(h.cfg.Sys.DataDir, it.Filename) {
+			deleted++
+		}
+	}
+	h.syncMemoryToRunners()
+	writeJSON(w, 200, resp(0, "已清空", "", "", map[string]interface{}{"deleted": deleted}))
+}
+
+// HandleMemorySync 手动强制同步：把控制面记忆库推送到所有已配置的 runner。
+func (h *AdminHandler) HandleMemorySync(w http.ResponseWriter, r *http.Request) {
+	result := h.syncMemoryToRunners()
+	writeJSON(w, 200, resp(0, "success", "", "", result))
+}
+
+// syncMemoryToRunners 全量推送到所有已配置 runner（逐个尝试、逐个报告）。
+func (h *AdminHandler) syncMemoryToRunners() map[string]interface{} {
+	d := h.queue.Dispatcher()
+	runners, _ := h.store.ListRunners()
+	total := len(runners)
+	ok := 0
+	failed := 0
+	down := 0
+	details := make([]map[string]interface{}, 0, total)
+
+	files := engine.ReadAllMemories(h.cfg.Sys.DataDir)
+	targetDir, _ := filepath.Abs(engine.MemoryDir(h.cfg.Sys.DataDir))
+
+	for _, r := range runners {
+		if r.Status == "down" {
+			down++
+		}
+		detail := map[string]interface{}{"runner": r.Name, "status": r.Status, "ok": true}
+		if d == nil {
+			detail["ok"] = false
+			detail["error"] = "无可用的 runner 调度器"
+			failed++
+		} else if err := d.SyncMemory(r.Addr, targetDir, files); err != nil {
+			detail["ok"] = false
+			detail["error"] = err.Error()
+			failed++
+		} else {
+			ok++
+		}
+		details = append(details, detail)
+	}
+	slog.Info("memory_sync_done", "total", total, "ok", ok, "failed", failed, "down", down)
+	return map[string]interface{}{
+		"total": total, "ok": ok, "failed": failed, "down": down, "details": details,
+	}
 }
 
 // decodeUploadFilename 还原 multer/busboy 对中文文件名的 latin1→UTF-8 解码问题
@@ -1836,15 +1953,44 @@ func (h *AdminHandler) HandleLinkLog(w http.ResponseWriter, r *http.Request) {
 // ── 会话管理 ──
 
 func (h *AdminHandler) HandleSessions(w http.ResponseWriter, r *http.Request) {
-	list, err := h.store.ListAllSessions()
-	if err != nil {
-		writeJSON(w, 500, resp(5000, err.Error(), "", "", nil))
-		return
+	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	page := atoiDefault(r.URL.Query().Get("page"), 1)
+	if page < 1 {
+		page = 1
 	}
-	if list == nil {
-		list = []store.Session{}
+	pageSize := atoiDefault(r.URL.Query().Get("page_size"), 10)
+	if pageSize > 100 {
+		pageSize = 100
 	}
-	writeJSON(w, 200, map[string]interface{}{"code": 0, "data": list})
+	if pageSize < 1 {
+		pageSize = 10
+	}
+
+	var items []store.Session
+	var total int
+
+	if taskID != "" {
+		// 会话表无 task_id，经 task_logs 中转：task_id → session_id → session。
+		if task, _ := h.store.GetTaskLog(taskID); task != nil && task.SessionID != "" {
+			if sess, _ := h.store.GetSession(task.SessionID); sess != nil {
+				items = []store.Session{*sess}
+				total = 1
+			}
+		}
+	} else {
+		var err error
+		items, total, err = h.store.ListSessionsPaged((page-1)*pageSize, pageSize)
+		if err != nil {
+			writeJSON(w, 500, resp(5000, err.Error(), "", "", nil))
+			return
+		}
+	}
+	if items == nil {
+		items = []store.Session{}
+	}
+	writeJSON(w, 200, map[string]interface{}{"code": 0, "data": map[string]interface{}{
+		"total": total, "page": page, "page_size": pageSize, "items": items,
+	}})
 }
 
 func (h *AdminHandler) HandleSessionDelete(w http.ResponseWriter, r *http.Request) {
@@ -1856,15 +2002,15 @@ func (h *AdminHandler) HandleSessionDelete(w http.ResponseWriter, r *http.Reques
 	}
 
 	// 逻辑删除（控制面 DB 状态必须始终由控制面维护）：
-	// 该 linkid 下未完成任务标记为 cancelled，session 标记为 closed。
-	cancelled := h.store.CancelByLinkid(session.LinkID)
+	// 该 session_key 下未完成任务标记为 cancelled，session 标记为 closed。
+	cancelled := h.store.CancelBySessionKey(session.SessionKey)
 	h.store.CloseSession(sessionID)
 
 	// 会话在远端 runner 上：转发删除（runner 侧删 workdir + 会话历史 + 取消在跑任务）。
 	// 转发失败不阻塞（磁盘文件残留，后续 cleanup / resume 降级兜底）。
 	if session.RunnerID != "" && h.queue.Dispatcher() != nil {
 		if h.proxyToRunner(w, r, session.RunnerID, "/session/"+sessionID) {
-			slog.Info("session_deleted", "session", sessionID, "linkid", session.LinkID, "cancelled_tasks", cancelled, "runner", session.RunnerID)
+			slog.Info("session_deleted", "session", sessionID, "session_key", session.SessionKey, "cancelled_tasks", cancelled, "runner", session.RunnerID)
 			return
 		}
 	}
@@ -1874,7 +2020,7 @@ func (h *AdminHandler) HandleSessionDelete(w http.ResponseWriter, r *http.Reques
 	if _, err := os.Stat(workDir); err == nil {
 		_ = os.RemoveAll(workDir)
 	}
-	slog.Info("session_deleted", "session", sessionID, "linkid", session.LinkID, "cancelled_tasks", cancelled)
+	slog.Info("session_deleted", "session", sessionID, "session_key", session.SessionKey, "cancelled_tasks", cancelled)
 	writeJSON(w, 200, resp(0, "已删除", "", "", nil))
 }
 
@@ -2199,8 +2345,8 @@ func (h *AdminHandler) HandleChatNew(w http.ResponseWriter, r *http.Request) {
 		if n.Method == "session.event" {
 			if sid, _ := n.Payload["sessionId"].(string); sid != "" && capturedSessionId == "" {
 				capturedSessionId = sid
-				// 同时写入 sessions 表，前端据此发起后续续聊
-				_ = h.store.UpsertSession(sid, linkid)
+				// 聊天会话不复用业务上下文：session_key 为空，每次独立会话。
+				_ = h.store.UpsertSessionByKey(sid, "")
 			}
 		}
 		data, _ := json.Marshal(n)

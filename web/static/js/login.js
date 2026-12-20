@@ -70,8 +70,8 @@ document.getElementById('forcePwdForm').addEventListener('submit', async functio
         errDiv.style.display = 'block';
         return;
     }
-    if (newPwd.length < 8) {
-        errDiv.textContent = '密码长度至少 8 位';
+    if (newPwd.length < 15) {
+        errDiv.textContent = '密码长度至少 15 位';
         errDiv.style.display = 'block';
         return;
     }

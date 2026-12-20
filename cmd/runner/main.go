@@ -21,7 +21,7 @@ import (
 //
 // 只读环境变量（无 cfg.yml / SQLite / secrets.key）：
 //   RUNTIME_DIR            本地运行时目录（tasks/ + dsh-home/），默认 ./runtime
-//   RUNNER_PORT            监听端口，默认 21001
+//   RUNNER_PORT            监听端口，默认 31001
 //   RUNNER_MAX_CONCURRENT  单 runner 最大并发任务数，默认 5
 //   RUNNER_TOKEN           控制面↔runner 认证 token（空则跳过鉴权，仅开发）
 //   RUNNER_USE_HTTPS       是否 HTTPS，默认 1（0 退化为 HTTP，仅开发）
@@ -29,7 +29,7 @@ import (
 // 所有执行输入由控制面在 RunRequest 里一次性下发。
 func main() {
 	runtimeDir := envOr("RUNTIME_DIR", "runtime")
-	port := envIntOr("RUNNER_PORT", 21001)
+	port := envIntOr("RUNNER_PORT", 31001)
 	capacity := envIntOr("RUNNER_MAX_CONCURRENT", 5)
 	token := os.Getenv("RUNNER_TOKEN")
 	useHTTPS := envOr("RUNNER_USE_HTTPS", "1") != "0"

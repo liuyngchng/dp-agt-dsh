@@ -38,7 +38,26 @@ RUN apt-get update && \
         bubblewrap \
         ca-certificates \
         curl \
+        dnsutils \
+        file \
+        iputils-ping \
         jq \
+        lsof \
+        net-tools \
+        netcat-openbsd \
+        openssl \
+        p7zip-full \
+        procps \
+        python3 \
+        ripgrep \
+        sqlite3 \
+        telnet \
+        uchardet \
+        unzip \
+        vim-tiny \
+        wget \
+        xxd \
+        zip \
         libstdc++6 \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
@@ -57,9 +76,12 @@ COPY bin/deepseek-harness-sdk-runtime-linux-x64 /app/bin/deepseek-harness-sdk-ru
 COPY bin/deepseek-harness-sdk-runtime-linux-x64-rg /app/bin/deepseek-harness-sdk-runtime-linux-x64-rg
 COPY bin/linux-x64 /app/bin/linux-x64
 
-# 复制提示词 + 前端
+# 复制提示词（模板上传接口会删除 prompts/ 后重建，故 /app/prompts 需任意 uid 可写）
 COPY prompts/ /app/prompts/
-COPY web/ /app/web/
+
+# 前端页面（web/）不再打入镜像：由 compose/deploy.sh 的 bind mount 从宿主机
+# 挂载到 /app/web。这里仅建目录并放开权限，保证任意 HOST_UID 可写。
+RUN mkdir -p /app/web && chmod 777 /app/web
 
 # 复制 HTTPS 证书（由 build.sh 生成，直接打入镜像，chmod 644 保证任意 uid 可读）
 COPY deploy/certs/ /app/deploy/certs/
@@ -73,13 +95,16 @@ RUN mkdir -p /app/data/tasks /app/data/logs /app/data/dsh-home
 # runner 侧：runtime/tasks（工作目录）+ runtime/dsh-home（会话历史落盘，可挂载持久化）。
 RUN mkdir -p /app/runtime/tasks /app/runtime/dsh-home && chmod 0777 /app/runtime /app/runtime/tasks /app/runtime/dsh-home
 
+# /app 与 /app/prompts 需任意 uid 可写（模板上传会删 prompts/ 后重建）。
+RUN chmod 777 /app && chmod -R 777 /app/prompts
+
 # 复制配置模板
 COPY data/cfg.yml.template /app/data/cfg.yml.template
 
 # 静态种子资源（第 2 类：cfg.csv.template / mock.json 随镜像打进 /app/assets，不依赖宿主机挂载）
 COPY data/cfg.csv.template data/mock.json /app/assets/
 
-EXPOSE 20002
+EXPOSE 30001
 
 ENV DATA_DIR=/app/data
 

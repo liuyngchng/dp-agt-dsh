@@ -317,6 +317,24 @@ func main() {
 		}
 	})
 
+	// 运行监控
+	adminMux.HandleFunc("/admin/monitor", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			ah.HandleMonitor(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+
+	// 缓存管理
+	adminMux.HandleFunc("/admin/cache/prompt-refresh", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			ah.HandlePromptRefresh(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+
 	// 数据管理（仅管理员）
 	adminMux.HandleFunc("/admin/data-tables", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "GET" {
@@ -353,6 +371,37 @@ func main() {
 			http.NotFound(w, r)
 		}
 	})
+	// 异步导出 task_logs → CSV
+	adminMux.HandleFunc("/admin/data-tables/task_logs/export", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			ah.HandleTaskExport(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/data-tables/task_logs/export/jobs", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			ah.HandleTaskExportJobs(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/data-tables/task_logs/export/", func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if strings.HasSuffix(path, "/download") {
+			if r.Method == "GET" {
+				ah.HandleTaskExportDownload(w, r)
+			} else {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if r.Method == "DELETE" {
+			ah.HandleTaskExportDelete(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
 	adminMux.HandleFunc("/admin/data-tables/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "DELETE":
@@ -375,17 +424,74 @@ func main() {
 	})
 	adminMux.HandleFunc("/admin/prompt-preview", ah.HandlePromptPreview)
 
+	// 在线编辑提示词 + 历史版本回溯
+	adminMux.HandleFunc("/admin/prompt-file", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "GET":
+			ah.HandlePromptFile(w, r)
+		case "PUT":
+			ah.HandlePromptFileSave(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/prompt-version", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			ah.HandlePromptVersionList(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/prompt-version/batches", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			ah.HandlePromptVersionBatches(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/prompt-version/rollback", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			ah.HandlePromptVersionRollback(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/prompt-version/rollback-batch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			ah.HandlePromptVersionRollbackBatch(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/prompt-version/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			ah.HandlePromptVersionDetail(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+
 	// 记忆管理
 	adminMux.HandleFunc("/admin/memory", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "GET" {
+		switch r.Method {
+		case "GET":
 			ah.HandleMemoryList(w, r)
-		} else {
+		case "DELETE":
+			ah.HandleMemoryClear(w, r)
+		default:
 			http.NotFound(w, r)
 		}
 	})
 	adminMux.HandleFunc("/admin/memory/upload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" {
 			ah.HandleMemoryUpload(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/memory/sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" {
+			ah.HandleMemorySync(w, r)
 		} else {
 			http.NotFound(w, r)
 		}
@@ -581,6 +687,22 @@ func fileExists(p string) bool {
 
 func cleanupExpired(s *store.Store, cfg *config.Config) {
 	retentionDays := cfg.Sys.RetentionDays
+
+	// 关闭已闲置超时的会话（status → closed，不再可 resume；记录/工作目录仍保留到 retention 清理）
+	if cfg.Sys.SessionIdleDays > 0 {
+		if idleClosed := s.CloseIdleSessions(cfg.Sys.SessionIdleDays); len(idleClosed) > 0 {
+			slog.Info("session_idle_close_done", "closed", len(idleClosed), "idle_days", cfg.Sys.SessionIdleDays)
+		}
+	}
+
+	// 清理过期导出任务（产物文件固定只保留 7 天）
+	cutoffMs := time.Now().UnixMilli() - 7*24*3600*1000
+	for _, job := range s.DeleteExpiredExportJobs(cutoffMs) {
+		if job.FilePath != "" {
+			_ = os.Remove(job.FilePath)
+		}
+	}
+
 	deletedTasks, expiredSessions := s.CleanupExpired(retentionDays)
 
 	if len(expiredSessions) > 0 {

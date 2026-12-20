@@ -5,6 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="/static/lib/font-awesome.all.min.css">
+    <link rel="stylesheet" href="/static/lib/flatpickr/flatpickr.min.css">
+    <link rel="stylesheet" href="/static/lib/flatpickr/flatpickr.confirmDate.css">
     <link rel="stylesheet" href="/static/css/admin.css">
     <title id="pageTitle">AI 数字员工</title>
 </head>
@@ -56,12 +58,47 @@
                     <div class="modal-lg" style="display:flex;flex-direction:column;">
                         <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                             <span id="promptPreviewTitle"><i class="fas fa-file-code"></i></span>
+                            <button type="button" class="cfg-btn cfg-btn-sm" id="promptPreviewEditBtn" onclick="openPromptEdit()" style="display:none;margin-left:8px;"><i class="fas fa-pen"></i> 编辑</button>
+                            <button type="button" class="cfg-btn cfg-btn-sm" id="promptPreviewHistoryBtn" onclick="openPromptHistory()" style="display:none;margin-left:8px;"><i class="fas fa-history"></i> 历史</button>
                             <button type="button" class="cfg-btn cfg-btn-reset" onclick="closePromptPreview()" style="margin-left:auto;">关闭</button>
                         </h3>
                         <pre id="promptPreviewContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;"></pre>
                         <div id="promptPreviewVars" style="flex-shrink:0;margin-top:16px;padding:14px;background:#f5f7fa;border-radius:8px;display:none;">
                             <div style="font-weight:600;color:#2c3e50;margin-bottom:10px;font-size:0.88rem;"><i class="fas fa-cubes"></i> 变量清单</div>
                             <div id="promptPreviewVarsList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 提示词在线编辑弹窗 -->
+                <div id="promptEditModal" class="modal-overlay" onclick="if(event.target===this)closePromptEdit()">
+                    <div class="modal-lg" style="display:flex;flex-direction:column;">
+                        <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><i class="fas fa-pen"></i> 编辑提示词 <span id="promptEditTitle" style="font-weight:normal;font-size:0.85rem;color:#888;"></span></h3>
+                        <div id="promptEditConflict" style="display:none;margin-top:12px;padding:12px 14px;background:#fff3e0;border:1px solid #ffcc80;border-radius:8px;color:#e65100;font-size:0.85rem;"></div>
+                        <textarea id="promptEditContent" spellcheck="false" style="flex:1;min-height:0;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border:1px solid #555;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre;overflow:auto;resize:none;"></textarea>
+                        <div class="modal-actions" style="margin-top:16px;">
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closePromptEdit()">取消</button>
+                            <button type="button" class="cfg-btn cfg-btn-save" onclick="savePromptEdit(false)"><i class="fas fa-check"></i> 保存</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 提示词历史版本弹窗 -->
+                <div id="promptHistoryModal" class="modal-overlay" onclick="if(event.target===this)closePromptHistory()">
+                    <div class="modal-lg" style="display:flex;flex-direction:column;max-height:90vh;">
+                        <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><i class="fas fa-history"></i> 历史版本 <span id="promptHistoryTitle" style="font-weight:normal;font-size:0.85rem;color:#888;"></span>
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closePromptHistory()" style="margin-left:auto;">关闭</button>
+                        </h3>
+                        <div style="display:flex;gap:10px;margin-top:16px;border-bottom:2px solid #eef1f6;flex-shrink:0;">
+                            <button type="button" class="sub-tab active" data-histtab="versions" onclick="switchPromptHistoryTab('versions')"><i class="fas fa-code-branch"></i> 版本列表</button>
+                            <button type="button" class="sub-tab" data-histtab="batches" onclick="switchPromptHistoryTab('batches')"><i class="fas fa-box-archive"></i> 上传批次</button>
+                        </div>
+                        <div id="promptHistoryVersions" class="prompt-history-panel" style="flex:1;min-height:0;overflow:auto;margin-top:12px;"></div>
+                        <div id="promptHistoryBatches" class="prompt-history-panel" style="flex:1;min-height:0;overflow:auto;margin-top:12px;display:none;">
+                            <table class="result-table">
+                                <thead><tr><th>时间</th><th>文件数</th><th>标签</th><th class="col-action">操作</th></tr></thead>
+                                <tbody id="promptBatchesTbody"><tr><td colspan="4" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
+                            </table>
                         </div>
                     </div>
                 </div>
@@ -146,6 +183,12 @@
             <div class="cfg-section" id="section-memory">
                 <h2><i class="fas fa-memory"></i> 记忆管理</h2>
                 <p>上传业务背景知识作为 Agent 的按需记忆。索引表会注入每个任务的提示词，量大将拖长上下文，请保持精简。单文件 ≤ 100KB，最多 20 个文件，总量 ≤ 2MB。文件存入 <code>data/memory/</code>，下一个新任务生效。支持 <code>.md</code> 单文件，<code>.xmind</code> 脑图（自动转 Markdown），或 <code>.tar.gz</code> / <code>.tgz</code> / <code>.zip</code> 批量包。</p>
+
+                <div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">
+                    <button type="button" class="cfg-btn cfg-btn-reset" onclick="syncMemoryToRunners()"><i class="fas fa-sync-alt"></i> 同步到 Runner</button>
+                    <button type="button" class="cfg-btn cfg-btn-danger" onclick="clearAllMemories()"><i class="fas fa-trash-alt"></i> 清空全部</button>
+                    <span id="memorySyncResult" style="font-size:0.82rem;color:#888;align-self:center;"></span>
+                </div>
 
                 <!-- 横向子 tab -->
                 <div class="sub-tabs" style="display:flex;gap:8px;margin:20px 0 24px;border-bottom:2px solid #eef1f6;">
@@ -309,17 +352,23 @@
                 <!-- ========== 会话管理 ========== -->
                 <div class="cfg-section" id="section-sessions">
                     <h2><i class="fas fa-comments"></i> 会话管理</h2>
-                    <div style="display:flex;gap:12px;margin-bottom:20px;align-items:center;">
+                    <div style="display:flex;gap:12px;margin-bottom:20px;align-items:center;flex-wrap:wrap;">
                         <button type="button" class="cfg-btn cfg-btn-save" onclick="newChat()"><i class="fas fa-plus"></i> 新建聊天</button>
-                        <button type="button" class="cfg-btn cfg-btn-reset" onclick="loadSessions()"><i class="fas fa-sync-alt"></i> 刷新</button>
-                        <span style="color:#888;font-size:0.85rem;">删除会话会同时清理该公文的 SDK 工作目录（含上下文快照）</span>
+                        <button type="button" class="cfg-btn cfg-btn-reset" onclick="loadSessions(1)"><i class="fas fa-sync-alt"></i> 刷新</button>
+                        <div class="form-g" style="margin:0;flex:1;min-width:220px;max-width:360px;">
+                            <input type="text" id="sessionsTaskId" placeholder="按 Task ID 过滤（留空显示全部）" style="width:100%;">
+                        </div>
+                        <button class="cfg-btn cfg-btn-save" onclick="loadSessions(1)" style="flex-shrink:0;"><i class="fas fa-search"></i> 查询</button>
+                        <button class="cfg-btn cfg-btn-reset" onclick="resetSessionFilter()" style="flex-shrink:0;">重置</button>
+                        <span style="color:#888;font-size:0.85rem;">删除会话会同时清理该分组的 SDK 工作目录（含上下文快照）</span>
                     </div>
                     <div class="table-scroll">
                         <table class="result-table">
-                            <thead><tr><th class="col-seq">序号</th><th>LinkID</th><th>状态</th><th class="col-date">创建时间</th><th class="col-date">更新时间</th><th class="col-action">操作</th></tr></thead>
+                            <thead><tr><th class="col-seq">序号</th><th>会话分组（session_key）</th><th>状态</th><th class="col-date">创建时间</th><th class="col-date">更新时间</th><th class="col-action">操作</th></tr></thead>
                             <tbody id="sessionsTbody"><tr><td colspan="6" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                         </table>
                     </div>
+                    <div id="sessionsPager" style="margin-top:12px;"></div>
                 </div>
 
                 <!-- 会话工作目录文件浏览弹窗 -->
@@ -345,6 +394,15 @@
                     </div>
                 </div>
 
+                <!-- ========== 运行监控 ========== -->
+                <div class="cfg-section" id="section-monitor">
+                    <h2><i class="fas fa-heartbeat"></i> 运行监控</h2>
+                    <div id="monitorSummary" style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:20px;"></div>
+                    <div id="monitorControl" style="margin-bottom:20px;"></div>
+                    <div id="monitorRunnerList" style="margin-bottom:20px;"></div>
+                    <div style="font-size:0.8rem;color:#888;"><i class="fas fa-sync-alt"></i> 每 5 秒自动刷新，仅在本页停留时生效。</div>
+                </div>
+
                 <!-- ========== 系统管理 ========== -->
                 <div class="cfg-section" id="section-sys">
                     <h2><i class="fas fa-sliders-h"></i> 系统管理</h2>
@@ -354,6 +412,7 @@
                         <button type="button" class="sub-tab active" data-subtab="settings" onclick="switchSysTab('settings')"><i class="fas fa-cog"></i> 系统设置</button>
                         <button type="button" class="sub-tab" data-subtab="trace" onclick="switchSysTab('trace')"><i class="fas fa-terminal"></i> SDK Trace</button>
                         <button type="button" class="sub-tab" data-subtab="data" onclick="switchSysTab('data')"><i class="fas fa-database"></i> 数据管理</button>
+                        <button type="button" class="sub-tab" data-subtab="cache" onclick="switchSysTab('cache')"><i class="fas fa-broom"></i> 缓存管理</button>
                     </div>
 
                     <!-- Tab 1：系统设置 -->
@@ -361,6 +420,16 @@
                         <div class="form-g" style="max-width:610px;">
                             <label>系统名称</label>
                             <input type="text" id="sysName" style="width:100%;">
+                        </div>
+
+                        <div class="form-g" style="max-width:610px;margin-top:16px;">
+                            <label>会话分组字段（session_key）</label>
+                            <input type="text" id="sessionKey" placeholder="例如 docId 或 user.id，留空 = 不复用上下文" style="width:100%;">
+                        </div>
+
+                        <div class="form-g" style="max-width:610px;margin-top:16px;">
+                            <label>任务展示字段（标题）</label>
+                            <input type="text" id="displayField" placeholder="例如 form_data.标题，留空 = 不显示标题列" style="width:100%;">
                         </div>
 
                         <h3 style="margin-top:24px;border-top:1px solid #e0e3e8;padding-top:20px;">对外 API 认证</h3>
@@ -416,6 +485,38 @@
                         <div style="margin-top:24px;padding-top:20px;border-top:1px solid #e0e3e8;">
                             <button class="cfg-btn cfg-btn-warn" onclick="vacuumDatabase()"><i class="fas fa-compress-alt"></i> 压缩数据库</button>
                             <span style="font-size:0.82rem;color:#888;margin-left:12px;">清空表后数据库文件不会自动变小，压缩（VACUUM）可回收磁盘空间，耗时视库大小而定。</span>
+                        </div>
+
+                        <!-- task_logs 异步导出 CSV -->
+                        <div id="taskLogExportPanel" style="margin-top:24px;padding-top:20px;border-top:1px solid #e0e3e8;">
+                            <h3 style="display:flex;align-items:center;gap:8px;"><i class="fas fa-file-csv"></i> 导出任务日志（task_logs）为 CSV</h3>
+                            <p style="color:#888;font-size:0.82rem;margin:8px 0 16px;">
+                                按<strong>创建时间</strong>筛选，半开区间 <code>[开始, 结束)</code>。时间跨度最大 <strong>48 小时</strong>，导出条数最大 <strong>2000</strong>。
+                            </p>
+                            <div style="background:#f8f9fb;border:1px solid #e0e3e8;border-radius:8px;padding:16px 18px;">
+                                <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
+                                    <div class="form-g" style="margin:0;"><label>开始时间</label><input type="text" id="exportStart" placeholder="YYYY-MM-DD HH:mm:ss"></div>
+                                    <div class="form-g" style="margin:0;"><label>结束时间</label><input type="text" id="exportEnd" placeholder="YYYY-MM-DD HH:mm:ss"></div>
+                                    <button class="cfg-btn cfg-btn-save" onclick="createTaskLogExport()"><i class="fas fa-play"></i> 导出</button>
+                                </div>
+                                <div style="display:flex;gap:10px;align-items:center;margin-top:14px;">
+                                    <button class="cfg-btn cfg-btn-sm" onclick="loadExportJobs()"><i class="fas fa-sync-alt"></i> 刷新任务状态</button>
+                                    <span style="font-size:0.82rem;color:#888;">导出在后台异步执行，完成后在下方点击「下载」。</span>
+                                </div>
+                            </div>
+                            <div id="exportJobsList" style="margin-top:16px;"></div>
+                        </div>
+                    </div>
+
+                    <!-- Tab 4：缓存管理 -->
+                    <div class="sub-panel" id="sub-sys-cache">
+                        <p style="color:#888;font-size:0.85rem;margin:0 0 20px;">
+                            管理提示词内存缓存。刷新操作用于磁盘与内存缓存不一致时的兜底，通常无需常规维护。
+                        </p>
+                        <div class="cfg-col">
+                            <h4 class="cfg-col-title"><i class="fas fa-file-code"></i> 提示词</h4>
+                            <button class="cfg-btn" onclick="refreshPromptCache()"><i class="fas fa-sync-alt"></i> 刷新</button>
+                            <p style="font-size:0.82rem;color:#888;margin:12px 0 0;">重新扫描 <code>prompts/</code> 目录并刷新内存缓存与访问路径列表。</p>
                         </div>
                     </div>
                 </div>
@@ -484,6 +585,9 @@
     <div id="toast" class="cfg-toast"></div>
 </div>
 
+<script src="/static/lib/flatpickr/flatpickr.min.js"></script>
+<script src="/static/lib/flatpickr/flatpickr.zh.js"></script>
+<script src="/static/lib/flatpickr/flatpickr.confirmDate.js"></script>
 <script src="/static/js/admin.js"></script>
 </body>
 </html>

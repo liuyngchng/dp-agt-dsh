@@ -142,6 +142,36 @@ func dig(obj map[string]interface{}, path string) interface{} {
 	return cur
 }
 
+// ExtractFieldValue 按点号路径从请求体提取字符串值（缺失/空 → 空串）。
+// 与 dp-agt 的 deepGet / extractFieldValue 语义一致。
+func ExtractFieldValue(body map[string]interface{}, path string) string {
+	if path == "" {
+		return ""
+	}
+	v := dig(body, path)
+	if v == nil {
+		return ""
+	}
+	s := strings.TrimSpace(fmt.Sprintf("%v", v))
+	return s
+}
+
+// EffectiveDisplayFieldPath 当前生效的任务展示字段：优先 DB config sys.display_field，其次 cfg/env。
+func EffectiveDisplayFieldPath(s *store.Store, fallback string) string {
+	if v := s.GetConfig("sys.display_field"); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// EffectiveSessionKeyPath 当前生效的会话分组字段：优先 DB config sys.session_key，其次 cfg/env。
+func EffectiveSessionKeyPath(s *store.Store, fallback string) string {
+	if v := s.GetConfig("sys.session_key"); v != "" {
+		return v
+	}
+	return fallback
+}
+
 // KeyToEnvName 把 prompt_config 的 key 转为 DP_ 前缀环境变量名：点→下划线，全大写。
 // 与 dp-agt 的 keyToEnvName 语义一致。
 func KeyToEnvName(key string) string {

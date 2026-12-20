@@ -35,10 +35,9 @@ type RunnerAddress struct {
 }
 
 type ServerConfig struct {
-	Port     int    `yaml:"port"`
-	SelfPort int    `yaml:"self_port"`
-	Debug    bool   `yaml:"debug"`
-	SelfIP   string `yaml:"self_ip"`
+	Port   int    `yaml:"port"`
+	Debug  bool   `yaml:"debug"`
+	SelfIP string `yaml:"self_ip"`
 }
 
 type SysConfig struct {
@@ -46,14 +45,42 @@ type SysConfig struct {
 	MaxPendingTasks    int `yaml:"max_pending_tasks"`
 	RetentionDays      int `yaml:"retention_days"`
 	DataDir            string
+
+	// 会话分组依据字段（JSON 根路径，支持点号嵌套，如 docId / user.id）；空 = 不复用，每次新建会话。
+	// 优先取 DB config 表 sys.session_key（管理员在系统设置里保存的），其次取此 cfg/env 值。
+	SessionKey string `yaml:"session_key"`
+	// 列表/详情展示字段（JSON 根路径，支持点号嵌套，如 form_data.标题）；空 = 不显示标题列。
+	DisplayField string `yaml:"display_field"`
+	// 同一 session 分组最多复用（resume）次数，超过后新建会话。
+	SessionMaxResume int `yaml:"session_max_resume"`
+	// 同一 session 分组最长复用天数（自创建起），超过后新建会话。
+	SessionMaxAgeDays int `yaml:"session_max_age_days"`
+	// 会话闲置（自最后活动 updated_ts 起算）超过该天数后自动关闭，不再可 resume。
+	SessionIdleDays int `yaml:"session_idle_days"`
+	// SDK 硬超时后，再等这么久仍未结束，看门狗强制杀进程树并落库 failed。
+	WatchdogGraceMs int `yaml:"watchdog_grace_ms"`
+	// 按天滚动日志保留数量（.log，不含 .gz）
+	LogRolledCount int `yaml:"log_rolled_count"`
+	// 压缩日志保留数量（.log.gz）
+	LogGzCount int `yaml:"log_gz_count"`
+	// 运行时工作目录（默认 runtime/，Docker 中为 /app/runtime；其中 claude-config/ 持久化，tasks/ 不挂载）
+	RuntimeDir string `yaml:"runtime_dir"`
 }
 
 type LLMConfig struct {
 	BaseURL                    string `yaml:"base_url"`
 	AuthToken                  string `yaml:"auth_token"`
 	Model                      string `yaml:"model"`
+	OpusModel                  string `yaml:"opus_model"`
+	SonnetModel                string `yaml:"sonnet_model"`
+	HaikuModel                 string `yaml:"haiku_model"`
+	SubagentModel              string `yaml:"subagent_model"`
+	EffortLevel                string `yaml:"effort_level"`
 	TimeoutMs                  int    `yaml:"timeout_ms"`
+	MaxTurns                   int    `yaml:"max_turns"`
 	DisableNonessentialTraffic bool   `yaml:"disable_nonessential_traffic"`
+	AttributionHeader          bool   `yaml:"attribution_header"`
+	AutoModeServer             bool   `yaml:"auto_mode_server"`
 
 	// dsh 内部字段（不从 yaml 读取）
 	Provider   string `yaml:"-"` // deepseek-official
@@ -93,8 +120,7 @@ func Load(dataDir string) (*Config, error) {
 	cfg := &Config{}
 
 	// server
-	cfg.Server.Port = intMap(raw, "server.port", 20002)
-	cfg.Server.SelfPort = intMap(raw, "server.self_port", 20003)
+	cfg.Server.Port = intMap(raw, "server.port", 30001)
 	cfg.Server.Debug = boolMap(raw, "server.debug", false)
 	cfg.Server.SelfIP = strMap(raw, "server.self_ip", "")
 
@@ -103,6 +129,15 @@ func Load(dataDir string) (*Config, error) {
 	cfg.Sys.MaxPendingTasks = intMap(raw, "sys.max_pending_tasks", 10)
 	cfg.Sys.RetentionDays = intMap(raw, "sys.retention_days", 180)
 	cfg.Sys.DataDir = strMap(raw, "sys.data_dir", "data")
+	cfg.Sys.SessionKey = strMap(raw, "sys.session_key", "")
+	cfg.Sys.DisplayField = strMap(raw, "sys.display_field", "")
+	cfg.Sys.SessionMaxResume = intMap(raw, "sys.session_max_resume", 10)
+	cfg.Sys.SessionMaxAgeDays = intMap(raw, "sys.session_max_age_days", 7)
+	cfg.Sys.SessionIdleDays = intMap(raw, "sys.session_idle_days", 7)
+	cfg.Sys.WatchdogGraceMs = intMap(raw, "sys.watchdog_grace_ms", 60000)
+	cfg.Sys.LogRolledCount = intMap(raw, "sys.log_rolled_count", 30)
+	cfg.Sys.LogGzCount = intMap(raw, "sys.log_gz_count", 60)
+	cfg.Sys.RuntimeDir = strMap(raw, "sys.runtime_dir", "")
 
 	// env override
 	if v := os.Getenv("DATA_DIR"); v != "" {
@@ -123,13 +158,60 @@ func Load(dataDir string) (*Config, error) {
 			cfg.Sys.MaxPendingTasks = n
 		}
 	}
+	if v := os.Getenv("SESSION_KEY"); v != "" {
+		cfg.Sys.SessionKey = v
+	}
+	if v := os.Getenv("DISPLAY_FIELD"); v != "" {
+		cfg.Sys.DisplayField = v
+	}
+	if v := os.Getenv("SESSION_MAX_RESUME"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Sys.SessionMaxResume = n
+		}
+	}
+	if v := os.Getenv("SESSION_MAX_AGE_DAYS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Sys.SessionMaxAgeDays = n
+		}
+	}
+	if v := os.Getenv("SESSION_IDLE_DAYS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Sys.SessionIdleDays = n
+		}
+	}
+	if v := os.Getenv("WATCHDOG_GRACE_MS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Sys.WatchdogGraceMs = n
+		}
+	}
+	if v := os.Getenv("LOG_ROLLED_COUNT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Sys.LogRolledCount = n
+		}
+	}
+	if v := os.Getenv("LOG_GZ_COUNT"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Sys.LogGzCount = n
+		}
+	}
+	if v := os.Getenv("RUNTIME_DIR"); v != "" {
+		cfg.Sys.RuntimeDir = v
+	}
 
 	// llm
 	cfg.LLM.BaseURL = strMap(raw, "llm.base_url", "")
 	cfg.LLM.AuthToken = strMap(raw, "llm.auth_token", "")
 	cfg.LLM.Model = strMap(raw, "llm.model", "deepseek-v4-pro")
+	cfg.LLM.OpusModel = strMap(raw, "llm.opus_model", "")
+	cfg.LLM.SonnetModel = strMap(raw, "llm.sonnet_model", "")
+	cfg.LLM.HaikuModel = strMap(raw, "llm.haiku_model", "")
+	cfg.LLM.SubagentModel = strMap(raw, "llm.subagent_model", "")
+	cfg.LLM.EffortLevel = strMap(raw, "llm.effort_level", "")
 	cfg.LLM.TimeoutMs = intMap(raw, "llm.timeout_ms", 300000)
+	cfg.LLM.MaxTurns = intMap(raw, "llm.max_turns", 100)
 	cfg.LLM.DisableNonessentialTraffic = boolMap(raw, "llm.disable_nonessential_traffic", true)
+	cfg.LLM.AttributionHeader = boolMap(raw, "llm.attribution_header", false)
+	cfg.LLM.AutoModeServer = boolMap(raw, "llm.auto_mode_server", false)
 
 	// 环境变量覆盖（dsh 原生使用 DEEPSEEK_BASE_URL / DEEPSEEK_API_KEY）
 	if v := os.Getenv("DEEPSEEK_BASE_URL"); v != "" {
@@ -140,6 +222,11 @@ func Load(dataDir string) (*Config, error) {
 	}
 	if v := os.Getenv("DEEPSEEK_MODEL"); v != "" {
 		cfg.LLM.Model = v
+	}
+	if v := os.Getenv("MAX_TURNS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.LLM.MaxTurns = n
+		}
 	}
 
 	// dsh 特有默认值
@@ -219,18 +306,33 @@ func (c *Config) DSHRuntimeDir() string {
 	return c.RuntimeTasksDir()
 }
 
+// RuntimeDir 返回运行时工作目录根（Docker 中 /app/runtime，本地 runtime/）。
+// 其中 tasks/ 不挂载、重启丢弃；dsh-home/ 持久化（runner 会话历史）。
+func (c *Config) RuntimeDir() string {
+	if dir := strings.TrimSpace(c.Sys.RuntimeDir); dir != "" {
+		return dir
+	}
+	abs, err := filepath.Abs(c.Sys.DataDir)
+	if err != nil {
+		abs = c.Sys.DataDir
+	}
+	return filepath.Join(filepath.Dir(abs), "runtime")
+}
+
 // RawConfig 返回原始 map（给 CLAUDE.md 模板用）
 func (c *Config) RawConfig() map[string]interface{} {
 	return map[string]interface{}{
 		"server": map[string]interface{}{
-			"port":      c.Server.Port,
-			"self_port": c.Server.SelfPort,
-			"self_ip":   c.Server.SelfIP,
+			"port":    c.Server.Port,
+			"self_ip": c.Server.SelfIP,
 		},
 		"sys": map[string]interface{}{
-			"max_concurrent_tasks": c.Sys.MaxConcurrentTasks,
-			"max_pending_tasks":    c.Sys.MaxPendingTasks,
-			"retention_days":       c.Sys.RetentionDays,
+			"max_concurrent_tasks":  c.Sys.MaxConcurrentTasks,
+			"max_pending_tasks":     c.Sys.MaxPendingTasks,
+			"retention_days":        c.Sys.RetentionDays,
+			"session_max_resume":    c.Sys.SessionMaxResume,
+			"session_max_age_days":  c.Sys.SessionMaxAgeDays,
+			"session_idle_days":     c.Sys.SessionIdleDays,
 		},
 		"llm": map[string]interface{}{
 			"base_url": c.LLM.BaseURL,

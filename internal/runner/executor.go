@@ -176,6 +176,10 @@ func (e *Executor) Run(ctx context.Context, req RunRequest, emit func(RunFrame) 
 	if req.ResumeSessionID != "" {
 		if err := cli.ResumeSession(sessionID); err != nil {
 			slog.Warn("resume failed, starting fresh", "task", req.TaskID, "session", sessionID, "err", err)
+			// 控制面据此关闭 DB 记录；本次由 runner 降级为新建继续。
+			if eerr := emit(RunFrame{Type: "resume_gone", SessionID: sessionID}); eerr != nil {
+				return nil, fmt.Errorf("emit resume_gone frame: %w", eerr)
+			}
 		}
 	}
 

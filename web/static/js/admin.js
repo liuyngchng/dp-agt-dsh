@@ -60,6 +60,8 @@ async function initNav() {
         // 绑定 tab 点击
         sidebar.querySelectorAll('.cfg-tab').forEach(tab => {
             tab.addEventListener('click', () => {
+                // 切到非监控页时停止轮询
+                if (tab.dataset.tab !== 'monitor') stopMonitorTimer();
                 sidebar.querySelectorAll('.cfg-tab').forEach(t => t.classList.remove('active'));
                 tab.classList.add('active');
                 document.querySelectorAll('.cfg-section').forEach(s => s.classList.remove('active'));
@@ -73,7 +75,13 @@ async function initNav() {
                 else if (tab.dataset.tab === 'users') loadUsers();
                 else if (tab.dataset.tab === 'audit') loadAudit(0);
                 else if (tab.dataset.tab === 'sessions') loadSessions();
+                else if (tab.dataset.tab === 'monitor') { startMonitorTimer(); loadMonitor(); }
             });
+        });
+
+        // 页面隐藏时停止轮询
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) stopMonitorTimer();
         });
 
         // 激活默认 tab
@@ -468,8 +476,14 @@ function openPromptPreview(idx) {
     const previews = window._promptPreviews || [];
     const p = previews[idx];
     if (!p) return;
+    window._promptPreviewFile = p.file || '';
     document.getElementById('promptPreviewTitle').innerHTML = '<i class="fas fa-file-code"></i> ' + escHtml(p.file);
     document.getElementById('promptPreviewContent').textContent = p.raw || '';
+
+    // 编辑 / 历史按钮：仅可编辑的访问路径 .md 文件显示
+    const editable = isEditablePromptFile(p.file);
+    document.getElementById('promptPreviewEditBtn').style.display = editable ? 'inline-block' : 'none';
+    document.getElementById('promptPreviewHistoryBtn').style.display = editable ? 'inline-block' : 'none';
 
     // 渲染变量清单
     const varsWrap = document.getElementById('promptPreviewVars');
@@ -496,6 +510,214 @@ function openPromptPreview(idx) {
 
 function closePromptPreview() {
     document.getElementById('promptPreviewModal').classList.remove('show');
+}
+
+// ============================================================
+// 提示词在线编辑 + 历史版本回溯
+// ============================================================
+
+// 是否允许在线编辑该文件：仅访问路径下的 .md，排除 claude-md.md、sections/、_ 前缀
+function isEditablePromptFile(file) {
+    if (!file || !/\.md$/.test(file)) return false;
+    const parts = String(file).split('/');
+    for (const seg of parts) {
+        if (seg === 'sections' || seg.startsWith('_')) return false;
+    }
+    if (parts[parts.length - 1] === 'claude-md.md') return false;
+    return true;
+}
+
+let _promptEditState = { file: '', baseHash: '' };
+
+async function openPromptEdit() {
+    const file = window._promptPreviewFile;
+    if (!file) return toast('未定位到文件', 'error');
+    try {
+        const res = await fetch(API + '/prompt-file?file=' + encodeURIComponent(file));
+        const json = await res.json();
+        if (json.code !== 0) { toast(json.message || '读取失败', 'error'); return; }
+        _promptEditState.file = file;
+        _promptEditState.baseHash = json.data.hash || '';
+        document.getElementById('promptEditTitle').textContent = file;
+        document.getElementById('promptEditContent').value = json.data.content || '';
+        document.getElementById('promptEditConflict').style.display = 'none';
+        document.getElementById('promptEditModal').classList.add('show');
+        document.getElementById('promptEditContent').focus();
+    } catch (err) { toast('读取失败: ' + err.message, 'error'); }
+}
+
+function closePromptEdit() {
+    document.getElementById('promptEditModal').classList.remove('show');
+}
+
+async function savePromptEdit(force) {
+    const file = _promptEditState.file;
+    const content = document.getElementById('promptEditContent').value;
+    if (!file) return toast('未定位到文件', 'error');
+    try {
+        const res = await fetch(API + '/prompt-file', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ file, content, base_hash: _promptEditState.baseHash, force: !!force }),
+        });
+        const json = await res.json();
+        if (res.status === 409) {
+            const serverHash = (json.data && json.data.hash) || '';
+            _promptEditState.baseHash = serverHash;
+            document.getElementById('promptEditConflict').innerHTML =
+                '<strong>⚠ 文件已被他人或上传包修改，你的改动尚未保存。</strong> 可点击「强制覆盖」以当前编辑内容覆盖，或先取消再手动合并。';
+            document.getElementById('promptEditConflict').style.display = 'block';
+            // 替换保存按钮为强制覆盖
+            toast('检测到冲突，请确认是否强制覆盖', 'error');
+            return;
+        }
+        if (json.code !== 0) { toast(json.message || '保存失败', 'error'); return; }
+        toast('保存成功，下一个新任务生效');
+        _promptEditState.baseHash = (json.data && json.data.hash) || '';
+        closePromptEdit();
+        // 刷新预览列表 + 当前预览
+        await loadPreview();
+        const previews = window._promptPreviews || [];
+        const idx = previews.findIndex(p => p.file === file);
+        if (idx >= 0) openPromptPreview(idx);
+    } catch (err) { toast('保存失败: ' + err.message, 'error'); }
+}
+
+function openPromptHistory() {
+    const file = window._promptPreviewFile;
+    if (!file) return toast('未定位到文件', 'error');
+    document.getElementById('promptHistoryTitle').textContent = file;
+    document.getElementById('promptHistoryVersions').innerHTML = '<div style="color:#999;text-align:center;padding:32px;">加载中...</div>';
+    document.getElementById('promptHistoryModal').classList.add('show');
+    switchPromptHistoryTab('versions');
+    loadPromptHistoryContent(file);
+}
+
+function closePromptHistory() {
+    document.getElementById('promptHistoryModal').classList.remove('show');
+}
+
+function switchPromptHistoryTab(tab) {
+    document.querySelectorAll('[data-histtab]').forEach(b => b.classList.toggle('active', b.dataset.histtab === tab));
+    document.getElementById('promptHistoryVersions').style.display = tab === 'versions' ? 'block' : 'none';
+    document.getElementById('promptHistoryBatches').style.display = tab === 'batches' ? 'block' : 'none';
+    if (tab === 'batches') loadPromptBatches();
+}
+
+async function loadPromptHistoryContent(file) {
+    const el = document.getElementById('promptHistoryVersions');
+    try {
+        const res = await fetch(API + '/prompt-version?file=' + encodeURIComponent(file));
+        const json = await res.json();
+        if (json.code !== 0) { el.innerHTML = '<div style="color:#e53e3e;text-align:center;padding:32px;">' + escHtml(json.message || '加载失败') + '</div>'; return; }
+        const versions = (json.data && json.data.versions) || [];
+        if (versions.length === 0) {
+            el.innerHTML = '<div style="color:#999;text-align:center;padding:32px;">暂无历史版本（该文件尚未有过改动）</div>';
+            return;
+        }
+        const sourceLabel = { edit: '在线编辑', upload: '文件包上传', rollback: '回滚' };
+        el.innerHTML = versions.map(function (v) {
+            const src = sourceLabel[v.source] || v.source || '-';
+            const stageTag = v.stage === 'before' ? '<span style="font-size:0.72rem;background:#e8f5e9;color:#2e7d32;padding:1px 6px;border-radius:4px;">上传前</span>'
+                : v.stage === 'after' ? '<span style="font-size:0.72rem;background:#fff3e0;color:#e65100;padding:1px 6px;border-radius:4px;">上传后</span>' : '';
+            return '<div style="display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f0f0f0;">'
+                + '<span style="color:#2c3e50;font-weight:600;">v' + v.version + '</span>'
+                + '<span style="color:#888;font-size:0.82rem;">' + fmtTs(v.created_at) + '</span>'
+                + '<span style="color:#888;font-size:0.82rem;">' + src + '</span>'
+                + stageTag
+                + (v.by ? '<span style="color:#888;font-size:0.82rem;">' + escHtml(v.by) + '</span>' : '')
+                + '<span style="margin-left:auto;display:flex;gap:8px;">'
+                + '<button type="button" class="cfg-btn-sm" onclick="viewPromptVersion(' + v.id + ')">查看</button>'
+                + '<button type="button" class="cfg-btn-sm" onclick="rollbackPromptVersion(' + v.id + ')">回滚到此版本</button>'
+                + '</span></div>';
+        }).join('');
+    } catch (err) {
+        el.innerHTML = '<div style="color:#e53e3e;text-align:center;padding:32px;">加载失败: ' + escHtml(err.message) + '</div>';
+    }
+}
+
+async function viewPromptVersion(id) {
+    try {
+        const res = await fetch(API + '/prompt-version/' + id);
+        const json = await res.json();
+        if (json.code !== 0) { toast(json.message || '读取失败', 'error'); return; }
+        const v = json.data && json.data.version;
+        if (!v) return toast('版本不存在', 'error');
+        // 在预览弹窗展示该版本内容（只读）
+        document.getElementById('promptPreviewTitle').innerHTML = '<i class="fas fa-file-code"></i> ' + escHtml(v.file || '');
+        document.getElementById('promptPreviewContent').textContent = v.content || '';
+        document.getElementById('promptPreviewEditBtn').style.display = 'none';
+        document.getElementById('promptPreviewHistoryBtn').style.display = 'none';
+        document.getElementById('promptPreviewVars').style.display = 'none';
+        closePromptHistory();
+        document.getElementById('promptPreviewModal').classList.add('show');
+        toast('正在查看版本 v' + v.version + '（只读）');
+    } catch (err) { toast('读取失败: ' + err.message, 'error'); }
+}
+
+async function rollbackPromptVersion(id) {
+    const file = window._promptPreviewFile;
+    if (!file) return;
+    if (!confirm('确定回滚「' + file + '」到此版本？当前内容会被覆盖，回滚会作为新版本记录。')) return;
+    try {
+        const res = await fetch(API + '/prompt-version/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ file: file, version_id: id }),
+        });
+        const json = await res.json();
+        if (json.code !== 0) { toast(json.message || '回滚失败', 'error'); return; }
+        toast('回滚成功，下一个新任务生效');
+        closePromptHistory();
+        await loadPreview();
+        const previews = window._promptPreviews || [];
+        const idx = previews.findIndex(p => p.file === file);
+        if (idx >= 0) openPromptPreview(idx);
+    } catch (err) { toast('回滚失败: ' + err.message, 'error'); }
+}
+
+async function loadPromptBatches() {
+    const tbody = document.getElementById('promptBatchesTbody');
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#999;padding:16px;">加载中...</td></tr>';
+    try {
+        const res = await fetch(API + '/prompt-version/batches');
+        const json = await res.json();
+        if (json.code !== 0) { tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#e53e3e;padding:16px;">' + escHtml(json.message || '加载失败') + '</td></tr>'; return; }
+        const batches = (json.data && json.data.batches) || [];
+        if (batches.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#999;padding:16px;">暂无上传批次历史</td></tr>';
+            return;
+        }
+        tbody.innerHTML = batches.map(function (b) {
+            return '<tr>'
+                + '<td class="col-date">' + fmtTs(b.created_at) + '</td>'
+                + '<td>' + b.file_count + '</td>'
+                + '<td>' + escHtml(b.batch_label || '-') + '</td>'
+                + '<td class="col-action"><button type="button" class="cfg-btn-danger-sm" onclick="rollbackPromptBatch(\'' + escJs(b.batch_id) + '\')">整批回滚</button></td>'
+                + '</tr>';
+        }).join('');
+    } catch (err) {
+        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#e53e3e;padding:16px;">加载失败: ' + escHtml(err.message) + '</td></tr>';
+    }
+}
+
+async function rollbackPromptBatch(batchId) {
+    if (!confirm('确定回滚整个上传批次？将恢复到该批次上传前的提示词状态，回滚会作为新版本记录。')) return;
+    try {
+        const res = await fetch(API + '/prompt-version/rollback-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ batch_id: batchId }),
+        });
+        const json = await res.json();
+        if (json.code !== 0) { toast(json.message || '回滚失败', 'error'); return; }
+        toast('批次回滚成功，下一个新任务生效');
+        await loadPromptBatches();
+        await loadPreview();
+        const previews = window._promptPreviews || [];
+        const idx = previews.findIndex(p => p.file === window._promptPreviewFile);
+        if (idx >= 0) openPromptPreview(idx);
+    } catch (err) { toast('回滚失败: ' + err.message, 'error'); }
 }
 
 // ==== 记忆管理 ====
@@ -1006,6 +1228,10 @@ async function loadSysConfig() {
             const title = sysName;
             document.getElementById('pageTitle').textContent = title;
             document.getElementById('sysNameHeader').textContent = title;
+            const sessionKey = document.getElementById('sessionKey');
+            if (sessionKey) sessionKey.value = json.data.sys.session_key || '';
+            const displayField = document.getElementById('displayField');
+            if (displayField) displayField.value = json.data.sys.display_field || '';
             const apiEnabled = json.data.api && json.data.api.auth_enabled;
             const hasToken = json.data.api && json.data.api.has_token;
             document.getElementById('apiAuthEnabled').checked = apiEnabled || false;
@@ -1041,11 +1267,17 @@ function toggleTokenVisibility() {
 
 async function saveSysConfig() {
     try {
+        const sessionKey = document.getElementById('sessionKey')?.value || '';
+        const displayField = document.getElementById('displayField')?.value || '';
         const res = await fetch(API + '/sys-config', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                sys: { name: document.getElementById('sysName').value },
+                sys: {
+                    name: document.getElementById('sysName').value,
+                    session_key: sessionKey,
+                    display_field: displayField
+                },
                 api: {
                     auth_enabled: document.getElementById('apiAuthEnabled').checked,
                     auth_token: document.getElementById('apiAuthToken').value
@@ -1074,7 +1306,163 @@ function switchSysTab(name) {
         loadLatestTraces();
     } else if (name === 'data') {
         loadDataTables();
+        initExportDatepickers();
+    } else if (name === 'cache') {
+        // 缓存管理无额外加载
     }
+}
+
+// ==== 运行监控 ====
+let _monitorTimer = null;
+
+function startMonitorTimer() {
+    stopMonitorTimer();
+    _monitorTimer = setInterval(loadMonitor, 5000);
+}
+
+function stopMonitorTimer() {
+    if (_monitorTimer) {
+        clearInterval(_monitorTimer);
+        _monitorTimer = null;
+    }
+}
+
+function fmtAgeMs(ageMs) {
+    if (ageMs == null || isNaN(ageMs)) return '-';
+    if (ageMs < 1000) return '刚刚';
+    if (ageMs < 60000) return Math.floor(ageMs / 1000) + ' 秒前';
+    if (ageMs < 3600000) return Math.floor(ageMs / 60000) + ' 分钟前';
+    return Math.floor(ageMs / 3600000) + ' 小时前';
+}
+
+function monitorStatusDot(color, title) {
+    return '<span class="monitor-dot" style="background:' + color + ';" title="' + escHtml(title) + '"></span>';
+}
+
+async function loadMonitor() {
+    const summaryEl = document.getElementById('monitorSummary');
+    const controlEl = document.getElementById('monitorControl');
+    const listEl = document.getElementById('monitorRunnerList');
+    if (!summaryEl || !controlEl || !listEl) return;
+    try {
+        const res = await fetch(API + '/monitor');
+        const json = await res.json();
+        const d = json.data || {};
+        const runners = d.runners || [];
+        const isCluster = d.mode === 'cluster';
+        const upCount = runners.filter(r => r.status === 'up').length;
+        const freeSum = runners.reduce((s, r) => s + (r.free_slots || 0), 0);
+
+        const cards = [
+            { label: '部署模式', value: isCluster ? '集群（' + runners.length + ' 节点）' : '单实例（本机执行）', icon: 'fa-network-wired' },
+            { label: '在线节点', value: upCount + ' / ' + runners.length, icon: 'fa-server' },
+            { label: '运行中', value: d.queue.running, icon: 'fa-play-circle' },
+            { label: '排队中', value: d.queue.pending, icon: 'fa-hourglass-half' },
+            { label: '空闲槽位', value: isCluster ? freeSum : '-', icon: 'fa-battery-half' },
+        ];
+        summaryEl.innerHTML = cards.map(c =>
+            '<div class="monitor-card"><div class="monitor-card-label"><i class="fas ' + c.icon + '"></i> ' + escHtml(c.label) + '</div>'
+            + '<div class="monitor-card-value">' + escHtml(String(c.value)) + '</div></div>'
+        ).join('');
+
+        controlEl.innerHTML =
+            '<div class="monitor-control-bar">'
+            + '<span><i class="fas fa-sliders-h"></i> 全局并发上限：<strong>' + escHtml(String(d.queue.max_concurrent)) + '</strong></span>'
+            + '<span><i class="fas fa-layer-group"></i> 队列上限：<strong>' + escHtml(String(d.queue.max_pending)) + '</strong></span>'
+            + '<span><i class="fas fa-clock"></i> 控制面已运行：<strong>' + escHtml(fmtDuration(d.control_uptime_ms)) + '</strong></span>'
+            + (isCluster ? '<span><i class="fas fa-heartbeat"></i> 心跳周期：<strong>' + escHtml(fmtDuration(d.runner.heartbeat_ms)) + '</strong></span>' : '')
+            + '</div>';
+
+        if (!isCluster) {
+            listEl.innerHTML = '<p style="color:#888;">未配置远端 runner，任务在本进程内执行（单实例回退模式）。</p>';
+            return;
+        }
+
+        let html = '<div class="table-scroll"><table class="result-table"><thead><tr>'
+            + '<th class="col-status">状态</th><th class="col-node">节点</th><th class="col-num">容量</th>'
+            + '<th class="col-num">运行中</th><th class="col-num">派发中</th><th class="col-num">空闲槽位</th>'
+            + '<th class="col-date">最后心跳</th><th class="col-date">启动时长</th>'
+            + '</tr></thead><tbody>';
+        for (const r of runners) {
+            const up = r.status === 'up';
+            const ageMs = r.heartbeat_age_ms;
+            const stale = !!r.stale;
+            const hbCell = up && ageMs != null
+                ? (stale
+                    ? '<span style="color:#f9a825;font-weight:600;">' + escHtml(fmtAgeMs(ageMs)) + '（超时）</span>'
+                    : escHtml(fmtAgeMs(ageMs)))
+                : '<span style="color:#999;">-</span>';
+            const capMismatch = up && r.reported_capacity != null && r.reported_capacity !== r.capacity;
+            const capCell = capMismatch
+                ? '<td class="col-num" style="color:#c62828;font-weight:600;" title="控制面配置 capacity=' + r.capacity
+                    + '，runner 实际 RUNNER_MAX_CONCURRENT=' + r.reported_capacity + '，二者不一致，请对齐">⚠ ' + r.capacity + '</td>'
+                : '<td class="col-num">' + r.capacity + '</td>';
+            const dotColor = !up ? '#c62828' : (stale ? '#f9a825' : '#2e7d32');
+            const dotTitle = !up ? '离线' : (stale ? '在线（心跳超时）' : '在线');
+            html += '<tr>'
+                + '<td class="col-status">' + monitorStatusDot(dotColor, dotTitle) + '</td>'
+                + '<td class="col-node"><span class="node-name" title="' + escHtml(r.name + ' — ' + r.addr) + '">' + escHtml(r.name) + '</span></td>'
+                + capCell
+                + '<td class="col-num">' + r.running_count + '</td>'
+                + '<td class="col-num">' + r.assigned + '</td>'
+                + '<td class="col-num">' + r.free_slots + '</td>'
+                + '<td>' + hbCell + '</td>'
+                + '<td>' + escHtml(up && r.uptime_ms ? fmtDuration(r.uptime_ms) : '-') + '</td>'
+                + '</tr>';
+        }
+        html += '</tbody></table></div>';
+        listEl.innerHTML = html;
+    } catch (err) {
+        summaryEl.innerHTML = '<div style="color:#e53e3e;padding:12px 0;">加载失败: ' + escHtml(err.message) + '</div>';
+        controlEl.innerHTML = '';
+        listEl.innerHTML = '';
+    }
+}
+
+// ==== 缓存管理 ====
+async function refreshPromptCache() {
+    try {
+        const res = await fetch(API + '/cache/prompt-refresh', { method: 'POST' });
+        const json = await res.json();
+        if (json.code === 0) toast('提示词缓存已刷新（' + (json.data && json.data.count || 0) + ' 个文件）', 'success');
+        else toast(json.message || '刷新失败', 'error');
+    } catch (err) { toast('刷新失败: ' + err.message, 'error'); }
+}
+
+// ==== 记忆库同步 / 清空 ====
+async function syncMemoryToRunners() {
+    const resultEl = document.getElementById('memorySyncResult');
+    if (resultEl) resultEl.textContent = '同步中...';
+    try {
+        const res = await fetch(API + '/memory/sync', { method: 'POST' });
+        const json = await res.json();
+        const d = json.data || {};
+        if (json.code === 0) {
+            const msg = '同步完成：成功 ' + d.ok + ' / 失败 ' + d.failed + ' / 离线 ' + d.down + '（共 ' + d.total + ' 个 runner）';
+            if (resultEl) resultEl.textContent = msg;
+            toast(msg, d.failed > 0 ? 'error' : 'success');
+        } else {
+            if (resultEl) resultEl.textContent = json.message || '同步失败';
+            toast(json.message || '同步失败', 'error');
+        }
+    } catch (err) {
+        if (resultEl) resultEl.textContent = '同步失败: ' + err.message;
+        toast('同步失败: ' + err.message, 'error');
+    }
+}
+
+async function clearAllMemories() {
+    if (!confirm('确认清空全部记忆文件？此操作不可逆，且会同步清空所有 runner 上的记忆库。')) return;
+    try {
+        const res = await fetch(API + '/memory', { method: 'DELETE' });
+        const json = await res.json();
+        if (json.code === 0) {
+            toast('已清空 ' + (json.data && json.data.deleted || 0) + ' 个记忆文件', 'success');
+            loadMemories();
+        } else {
+            toast(json.message || '清空失败', 'error');
+        }
+    } catch (err) { toast('清空失败: ' + err.message, 'error'); }
 }
 
 let _dataTableMeta = [];
@@ -1393,6 +1781,127 @@ async function vacuumDatabase() {
     }
 }
 
+// ==== task_logs 异步导出 CSV ====
+function initExportDatepickers() {
+    if (!window.flatpickr) return;
+    const opts = {
+        locale: 'zh',
+        enableTime: true,
+        enableSeconds: true,
+        time_24hr: true,
+        dateFormat: 'Y-m-d H:i:S',
+        allowInput: true,
+        plugins: [new window.confirmDatePlugin({ confirmText: '确定 ' })],
+    };
+    window.flatpickr('#exportStart', opts);
+    window.flatpickr('#exportEnd', opts);
+}
+
+async function createTaskLogExport() {
+    const startRaw = document.getElementById('exportStart').value;
+    const endRaw = document.getElementById('exportEnd').value;
+    if (!startRaw || !endRaw) {
+        toast('请填写开始时间和结束时间', 'error');
+        return;
+    }
+
+    // 接受 YYYY-MM-DD HH:mm:ss / YYYY-MM-DD HH:mm（空格或 T 分隔），统一为 YYYY-MM-DD HH:mm:ss
+    const norm = (v) => {
+        const t = v.trim().replace('T', ' ');
+        if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(t)) return null;
+        return /:\d{2}$/.test(t) ? t : t + ':00';
+    };
+    const start = norm(startRaw);
+    const end = norm(endRaw);
+    if (!start || !end) {
+        toast('时间格式应为 YYYY-MM-DD HH:mm:ss', 'error');
+        return;
+    }
+
+    const btn = event && event.currentTarget;
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 提交中...'; }
+    try {
+        const res = await fetch(API + '/data-tables/task_logs/export', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ start: start, end: end }),
+        });
+        const json = await res.json();
+        if (json.code === 0) {
+            toast('导出任务已创建，正在后台生成 CSV', 'success');
+            loadExportJobs();
+        } else {
+            toast(json.message || '创建导出任务失败', 'error');
+        }
+    } catch (err) {
+        toast('创建导出任务失败: ' + err.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-play"></i> 导出'; }
+    }
+}
+
+async function loadExportJobs() {
+    const box = document.getElementById('exportJobsList');
+    if (!box) return;
+    try {
+        const res = await fetch(API + '/data-tables/task_logs/export/jobs?limit=20');
+        const json = await res.json();
+        const items = (json.data && json.data.items) || [];
+        if (items.length === 0) {
+            box.innerHTML = '<div style="color:#999;padding:12px 0;">暂无导出任务</div>';
+            return;
+        }
+
+        let html = '<div class="table-scroll"><table class="result-table"><thead><tr>'
+            + '<th>状态</th><th>时间范围</th><th>行数</th><th>大小</th><th>创建时间</th><th class="col-action">操作</th>'
+            + '</tr></thead><tbody>';
+        items.forEach(j => {
+            const statusBadge = j.status === 'done'
+                ? '<span style="color:#2e7d32;font-weight:600;"><i class="fas fa-check-circle"></i> 完成</span>'
+                : j.status === 'failed'
+                    ? '<span style="color:#e53e3e;font-weight:600;" title="' + escHtml(j.error || '') + '"><i class="fas fa-times-circle"></i> 失败</span>'
+                    : '<span style="color:#b7791f;font-weight:600;"><i class="fas fa-spinner fa-spin"></i> 导出中</span>';
+
+            const range = escHtml((j.start_at || '') + ' ~ ' + (j.end_at || ''));
+            const actions = j.status === 'done'
+                ? '<a class="cfg-btn-sm" style="text-decoration:none;" href="' + API + '/data-tables/task_logs/export/' + encodeURIComponent(j.job_id) + '/download"><i class="fas fa-download"></i> 下载</a>'
+                    + '<button class="cfg-btn-sm del-btn" style="margin-left:6px;" onclick="deleteExportJob(\'' + escJs(j.job_id) + '\')" title="删除"><i class="fas fa-trash-alt"></i></button>'
+                : (j.status === 'failed'
+                    ? '<button class="cfg-btn-sm del-btn" onclick="deleteExportJob(\'' + escJs(j.job_id) + '\')" title="删除"><i class="fas fa-trash-alt"></i></button>'
+                    : '');
+
+            html += '<tr>'
+                + '<td>' + statusBadge + '</td>'
+                + '<td>' + range + '</td>'
+                + '<td>' + (j.row_count || 0).toLocaleString() + '</td>'
+                + '<td>' + (j.size_bytes ? fmtSize(j.size_bytes) : '-') + '</td>'
+                + '<td>' + escHtml(fmtTs(j.created_at)) + '</td>'
+                + '<td class="col-action">' + actions + '</td>'
+                + '</tr>';
+        });
+        html += '</tbody></table></div>';
+        box.innerHTML = html;
+    } catch (err) {
+        box.innerHTML = '<div style="color:#e53e3e;">加载导出任务失败: ' + escHtml(err.message) + '</div>';
+    }
+}
+
+async function deleteExportJob(jobId) {
+    if (!confirm('确定要删除该导出任务及其文件吗？')) return;
+    try {
+        const res = await fetch(API + '/data-tables/task_logs/export/' + encodeURIComponent(jobId), { method: 'DELETE' });
+        const json = await res.json();
+        if (json.code === 0) {
+            toast(json.message || '已删除', 'success');
+            loadExportJobs();
+        } else {
+            toast(json.message || '删除失败', 'error');
+        }
+    } catch (err) {
+        toast('删除失败: ' + err.message, 'error');
+    }
+}
+
 // ==== 用户管理 ====
 async function loadUsers() {
     try {
@@ -1529,46 +2038,59 @@ function closeStreamModal() {
 // ==============================
 // 会话管理
 // ==============================
-async function loadSessions() {
+let _sessionsPage = 1;
+const SESSIONS_PAGE_SIZE = 10;
+
+async function loadSessions(page = 1) {
+    _sessionsPage = page;
     const tbody = document.getElementById('sessionsTbody');
     if (!tbody) return;
     tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#999;padding:24px;">加载中...</td></tr>';
     let list = [];
+    let total = 0;
     try {
-        const r = await fetch('/admin/sessions');
+        const taskId = (document.getElementById('sessionsTaskId')?.value || '').trim();
+        const params = new URLSearchParams();
+        params.set('page', page);
+        params.set('page_size', SESSIONS_PAGE_SIZE);
+        if (taskId) params.set('task_id', taskId);
+        const r = await fetch('/admin/sessions?' + params.toString());
         const j = await r.json();
-        list = j.data || [];
+        const data = j.data || {};
+        list = Array.isArray(data.items) ? data.items : (Array.isArray(data) ? data : []);
+        total = data.total || list.length;
     } catch (e) {
         tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#e53e3e;padding:24px;">加载失败</td></tr>';
+        document.getElementById('sessionsPager').innerHTML = '';
         return;
     }
     if (list.length === 0) {
         tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#999;padding:24px;">暂无会话</td></tr>';
+        document.getElementById('sessionsPager').innerHTML = '';
         return;
     }
+    const start = (_sessionsPage - 1) * SESSIONS_PAGE_SIZE;
     tbody.innerHTML = list.map((s, i) => {
         const sid = s.session_id || '';
-        const linkid = s.linkid || '';
+        const sessionKey = s.session_key || '-';
         const rowId = 'sess-row-' + i;
         const expandId = 'sess-exp-' + i;
         const isActive = s.status === 'active';
-        // 已关闭会话：续聊 / 删除按钮置灰禁用；时间线按钮仍可查看历史记录
         const chatBtn = isActive
-            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openChat('${escHtml(sid)}', '${escHtml(linkid)}')" title="进入会话续聊" style="margin-right:4px;"><i class="fas fa-comment-dots"></i></button>`
+            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openChat('${escHtml(sid)}', '${escHtml(sessionKey)}')" title="进入会话续聊" style="margin-right:4px;"><i class="fas fa-comment-dots"></i></button>`
             : `<button class="cfg-btn-sm cfg-btn-icon" disabled title="会话已关闭，无法续聊" style="margin-right:4px;"><i class="fas fa-comment-dots"></i></button>`;
         const delBtn = isActive
-            ? `<button class="cfg-btn-danger-sm" onclick="event.stopPropagation();deleteSession('${escHtml(sid)}', '${escHtml(linkid)}')" title="删除会话"><i class="fas fa-trash-alt"></i></button>`
+            ? `<button class="cfg-btn-danger-sm" onclick="event.stopPropagation();deleteSession('${escHtml(sid)}', '${escHtml(sessionKey)}')" title="删除会话"><i class="fas fa-trash-alt"></i></button>`
             : `<button class="cfg-btn-danger-sm" disabled title="会话已关闭" style="opacity:0.45;cursor:not-allowed;"><i class="fas fa-trash-alt"></i></button>`;
-        const filesBtn = `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(sid)}', '${escHtml(linkid)}')" title="浏览工作目录文件" style="margin-right:4px;"><i class="fas fa-folder-open"></i></button>`;
+        const filesBtn = `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(sid)}', '${escHtml(sessionKey)}')" title="浏览工作目录文件" style="margin-right:4px;"><i class="fas fa-folder-open"></i></button>`;
         return `<tr id="${rowId}" style="cursor:pointer;" onclick="toggleSessionExpand('${rowId}', '${expandId}')">
-            <td class="col-seq">${i + 1}</td>
-            <td><span style="font-family:monospace;font-size:0.82rem;">${escHtml(linkid)}</span></td>
+            <td class="col-seq">${start + i + 1}</td>
+            <td><span style="font-family:monospace;font-size:0.82rem;">${escHtml(sessionKey)}</span></td>
             <td>${isActive ? '<span class="badge badge-processing">活跃</span>' : '<span class="badge badge-cancelled">关闭</span>'}</td>
             <td class="col-date">${fmtTs(s.created_at)}</td>
             <td class="col-date">${fmtTs(s.updated_at)}</td>
             <td class="col-action" style="width:160px;">
                 ${filesBtn}
-                <button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();viewLinkTimeline('${escHtml(linkid)}')" title="处理时间线" style="margin-right:4px;"><i class="fas fa-history"></i></button>
                 ${chatBtn}
                 ${delBtn}
             </td>
@@ -1580,10 +2102,18 @@ async function loadSessions() {
             </td>
         </tr>`;
     }).join('');
+    const totalPages = Math.max(1, Math.ceil(total / SESSIONS_PAGE_SIZE));
+    document.getElementById('sessionsPager').innerHTML = pagerHtml(_sessionsPage, totalPages, 'loadSessions');
+}
+
+function resetSessionFilter() {
+    const input = document.getElementById('sessionsTaskId');
+    if (input) input.value = '';
+    loadSessions(1);
 }
 
 async function deleteSession(sessionId, linkid) {
-    if (!confirm('删除会话 ' + sessionId.substring(0, 12) + '... ?\n\n将同时清理该公文 (' + (linkid || '-') + ') 的 SDK 工作目录，包含上下文快照。')) return;
+    if (!confirm('删除会话 ' + sessionId.substring(0, 12) + '... ?\n\n将同时清理该分组 (' + (linkid || '-') + ') 的 SDK 工作目录，包含上下文快照。')) return;
     try {
         const r = await fetch('/admin/sessions/' + encodeURIComponent(sessionId), { method: 'DELETE' });
         const j = await r.json();

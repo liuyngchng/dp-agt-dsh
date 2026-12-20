@@ -32,7 +32,14 @@ if [ -z "$WHEEL" ]; then
 fi
 
 echo "==> 解压 wheel: $(basename "$WHEEL")"
-unzip -q "$WHEEL" -d "$TMPDIR/wheel"
+# 不依赖系统 unzip（部分精简环境未安装）；wheel 本质是 zip，直接用 Python 标准库解压。
+# 环境里已有 pip，Python 必然可用。
+python3 - "$WHEEL" "$TMPDIR/wheel" <<'PYEOF'
+import sys, zipfile
+wheel, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(wheel) as z:
+    z.extractall(dest)
+PYEOF
 
 echo "==> 复制二进制到 $BIN_DIR/"
 mkdir -p "$BIN_DIR"

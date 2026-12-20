@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -46,6 +47,14 @@ func (h *AuthHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		password = body.UserPwd
 	}
 
+	ip := clientIP(r)
+
+	// 登录防爆破预检（账号/IP 锁定 → 指数退避 → IP 全局限流）
+	if blocked, retryAfter, msg := guard.check(username, ip); blocked {
+		sendBlocked(w, retryAfter, msg)
+		return
+	}
+
 	if username == "" || password == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "用户名和密码不能为空"})
 		return
@@ -53,6 +62,13 @@ func (h *AuthHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 
 	token, ok := h.auth.Login(username, password)
 	if !ok {
+		guard.recordFailure(username, ip)
+		u, _ := h.store.GetUser(username)
+		if u == nil {
+			slog.Warn("auth_login_user_not_found", "username", username, "ip", ip)
+		} else {
+			slog.Warn("auth_login_wrong_password", "username", username, "ip", ip)
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]interface{}{"error": "用户名或密码错误"})
 		return
 	}
@@ -60,14 +76,35 @@ func (h *AuthHandler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	u, _ := h.store.GetUser(username)
 	mustChange := u != nil && u.MustChangePwd
 
+	// admin 首次登录：2h 内未修改则初始密码失效
+	if mustChange && u != nil {
+		var createdSec int64
+		if u.CreatedTs > 0 {
+			createdSec = u.CreatedTs / 1000
+		} else if u.CreatedAt != "" {
+			if t, err := time.Parse("2006-01-02 15:04:05.000", u.CreatedAt); err == nil {
+				createdSec = t.Unix()
+			}
+		}
+		if createdSec > 0 && time.Now().Unix()-createdSec > 2*3600 {
+			slog.Warn("auth_must_change_pwd_expired", "username", username)
+			writeJSON(w, http.StatusForbidden, map[string]interface{}{"error": "初始密码已过期（2小时内未修改），请联系管理员重置"})
+			return
+		}
+	}
+
+	guard.recordSuccess(username, ip)
+
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Expires:  time.Now().Add(24 * time.Hour),
 		SameSite: http.SameSiteLaxMode,
+		Secure:   true,
 	})
+
+	slog.Info("user_login", "user", username)
 
 	// dp-agt 前端协议（status: ok）
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -167,8 +204,8 @@ func (h *AuthHandler) HandleChangePassword(w http.ResponseWriter, r *http.Reques
 }
 
 func validatePasswordStrength(password string) string {
-	if len(password) < 8 {
-		return "密码长度至少 8 位"
+	if len(password) < 15 {
+		return "密码长度至少 15 位"
 	}
 	hasLetter := false
 	hasDigit := false

@@ -108,6 +108,20 @@ func (c *HTTPClient) Cancel(addr, taskID string) (bool, error) {
 	return code == http.StatusOK, nil
 }
 
+// SyncMemory POST /sync-memory：把记忆库全量推送到某 runner。
+func (c *HTTPClient) SyncMemory(addr, targetDir string, files map[string]string) error {
+	code, data, err := c.doJSON(http.MethodPost, addr, "/sync-memory", map[string]interface{}{
+		"dir": targetDir, "files": files,
+	})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("runner sync-memory 返回 %d: %s", code, string(data))
+	}
+	return nil
+}
+
 // StreamRun POST /run（长连接 NDJSON 流）。
 //
 // onFrame 逐帧回调；onEnd 收尾（正常结束 / 连接断开 / 出错）。

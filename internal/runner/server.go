@@ -21,25 +21,28 @@ import (
 // 只暴露内网接口，供控制面派发任务：
 //   POST /run              长连接，NDJSON 回传 SDK 消息流 + 结果
 //   POST /cancel           取消某个任务
+//   POST /sync-memory      全量同步记忆库 .md 文件
 //   GET  /status           心跳/容量上报
 //   GET  /session/:sid/*   会话历史 / 文件浏览 / 下载
 //   DELETE /session/:sid   取消该 linkid 任务 + 删 workdir + 删会话历史
 //
 // runner 不读 SQLite、不读 prompts/、不读 prompt_config、不读 secrets.key。
 type Server struct {
-	Executor *Executor
-	Token    string // 空则跳过鉴权（开发环境）
-	Capacity int
-	started  time.Time
+	Executor  *Executor
+	Token     string // 空则跳过鉴权（开发环境）
+	Capacity  int
+	MemoryDir string // 记忆库落盘目录（需与控制面注入的绝对路径一致）
+	started   time.Time
 }
 
 // NewServer 创建 runner 服务端。
 func NewServer(exec *Executor, token string, capacity int) *Server {
 	return &Server{
-		Executor: exec,
-		Token:    token,
-		Capacity: capacity,
-		started:  time.Now(),
+		Executor:  exec,
+		Token:     token,
+		Capacity:  capacity,
+		MemoryDir: os.Getenv("MEMORY_DIR"),
+		started:   time.Now(),
 	}
 }
 
@@ -50,6 +53,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/status", s.auth(s.handleStatus))
 	mux.HandleFunc("/run", s.auth(s.handleRun))
 	mux.HandleFunc("/cancel", s.auth(s.handleCancel))
+	mux.HandleFunc("/sync-memory", s.auth(s.handleSyncMemory))
 	mux.HandleFunc("/session/", s.auth(s.handleSession))
 	return mux
 }
@@ -159,6 +163,50 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	ok := CancelTask(body.TaskID)
 	slog.Info("runner_cancel_task", "task", body.TaskID, "ok", ok)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": ok})
+}
+
+// handleSyncMemory 全量同步记忆库：清空目标目录，写入控制面下发的 .md 文件。
+func (s *Server) handleSyncMemory(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Dir   string            `json:"dir"`
+		Files map[string]string `json:"files"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "invalid request"})
+		return
+	}
+	targetDir := body.Dir
+	if targetDir == "" {
+		targetDir = s.MemoryDir
+	}
+	if targetDir == "" {
+		targetDir = filepath.Join(os.Getenv("DATA_DIR"), "memory")
+	}
+	if targetDir == "" || targetDir == string(filepath.Separator) {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "缺少 dir"})
+		return
+	}
+
+	if _, err := os.Stat(targetDir); err == nil {
+		_ = os.RemoveAll(targetDir)
+	}
+	if err := os.MkdirAll(targetDir, 0755); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": "mkdir: " + err.Error()})
+		return
+	}
+
+	written := 0
+	for name, content := range body.Files {
+		safe := filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+		if safe == "." || safe == ".." || !strings.HasSuffix(strings.ToLower(safe), ".md") {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, safe), []byte(content), 0644); err == nil {
+			written++
+		}
+	}
+	slog.Info("runner_memory_synced", "dir", targetDir, "files", written)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "files": written})
 }
 
 // ── 会话代理（历史 / 文件 / 删除） ──

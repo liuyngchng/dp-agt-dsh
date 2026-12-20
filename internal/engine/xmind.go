@@ -3,6 +3,7 @@ package engine
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -125,31 +126,137 @@ func renderXmindTopic(topic *xmindTopic, depth int, lines *[]string) {
 }
 
 // XmindToMarkdown 将 .xmind 文件 buffer 解析为 Markdown 字符串。
+// 优先解析 XMind 2020+ 的 content.json，回退到 XMind 8 的 content.xml。
 // 失败时返回中文错误信息。
 func XmindToMarkdown(buf []byte) (string, error) {
+	// content.json（XMind 2020+ / Zen）优先。
+	if jsonText := readZipEntry(buf, "content.json"); jsonText != "" {
+		return jsonToMarkdown(jsonText)
+	}
 	xmlContent, err := readContentXML(buf)
 	if err != nil {
 		return "", err
 	}
-
 	topics, err := parseXmindTopics(xmlContent)
 	if err != nil {
 		return "", err
 	}
-
 	root := findRootTopic(topics)
 	if root == nil {
 		return "", fmt.Errorf("无法识别脑图结构，请确认是有效的 .xmind 文件")
 	}
-
 	var lines []string
 	if root.Title != "" {
 		lines = append(lines, "# "+root.Title)
 		lines = append(lines, "")
 	}
-	// 根主题已作为标题，仅递归渲染其子节点，避免标题重复
 	for _, kid := range root.Children {
 		renderXmindTopic(kid, 0, &lines)
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// readZipEntry 读取 ZIP 内某个文本条目（去 BOM），不存在返回空串。
+func readZipEntry(buf []byte, name string) string {
+	zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
+	if err != nil {
+		return ""
+	}
+	for _, f := range zr.File {
+		if f.Name != name {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return ""
+		}
+		defer rc.Close()
+		data, err := io.ReadAll(rc)
+		if err != nil {
+			return ""
+		}
+		return strings.TrimPrefix(string(data), "\ufeff")
+	}
+	return ""
+}
+
+// ── content.json（XMind 2020+ / Zen） ──
+
+type jsonXmindTopic struct {
+	Title    string            `json:"title"`
+	Children *jsonXmindChild   `json:"children"`
+}
+
+type jsonXmindChild struct {
+	Attached []jsonXmindTopic `json:"attached"`
+	Detached []jsonXmindTopic `json:"detached"`
+	Summary  []jsonXmindTopic `json:"summary"`
+	Callout  []jsonXmindTopic `json:"callout"`
+}
+
+func jsonChildren(t jsonXmindTopic) []jsonXmindTopic {
+	if t.Children == nil {
+		return nil
+	}
+	out := append([]jsonXmindTopic{}, t.Children.Attached...)
+	out = append(out, t.Children.Detached...)
+	return out
+}
+
+func renderJsonTopic(t jsonXmindTopic, depth int, lines *[]string) {
+	title := strings.TrimSpace(t.Title)
+	if title != "" {
+		*lines = append(*lines, strings.Repeat("  ", depth)+"- "+title)
+	}
+	for _, kid := range jsonChildren(t) {
+		renderJsonTopic(kid, depth+1, lines)
+	}
+	if t.Children != nil {
+		for _, s := range t.Children.Summary {
+			if st := strings.TrimSpace(s.Title); st != "" {
+				*lines = append(*lines, strings.Repeat("  ", depth+1)+"- 小结："+st)
+			}
+		}
+		for _, c := range t.Children.Callout {
+			if ct := strings.TrimSpace(c.Title); ct != "" {
+				*lines = append(*lines, strings.Repeat("  ", depth+1)+"- 备注："+ct)
+			}
+		}
+	}
+}
+
+func jsonToMarkdown(text string) (string, error) {
+	var data []jsonXmindTopic
+	if err := json.Unmarshal([]byte(text), &data); err != nil {
+		// 也兼容顶层是单个对象的情况。
+		var single jsonXmindTopic
+		if err2 := json.Unmarshal([]byte(text), &single); err2 == nil && (single.Title != "" || single.Children != nil) {
+			data = []jsonXmindTopic{single}
+		} else {
+			return "", fmt.Errorf("content.json 解析失败，文件可能已损坏")
+		}
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("无法识别脑图结构，请确认是有效的 .xmind 文件")
+	}
+	multi := len(data) > 1
+	var lines []string
+	for _, sheet := range data {
+		title := strings.TrimSpace(sheet.Title)
+		if title != "" {
+			if multi {
+				lines = append(lines, "## "+title)
+			} else {
+				lines = append(lines, "# "+title)
+			}
+			lines = append(lines, "")
+		}
+		for _, kid := range jsonChildren(sheet) {
+			renderJsonTopic(kid, 0, &lines)
+		}
+		if title != "" {
+			lines = append(lines, "")
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n")) + "\n", nil
 }

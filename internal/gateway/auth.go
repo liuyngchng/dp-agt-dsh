@@ -18,6 +18,10 @@ import (
 
 const CookieName = "dp_agt_session"
 
+// 登录态滑动窗口：最后一次使用后 2 小时失效。
+// Cookie 为「会话 Cookie」（不设 maxAge/expires），浏览器关闭即失效（与 dp-agt 一致）。
+const sessionTTL = 2 * time.Hour
+
 type Auth struct {
 	cfg    *config.Config
 	store  *store.Store
@@ -142,7 +146,7 @@ func (a *Auth) Login(username, password string) (string, bool) {
 	a.tokens[token] = &LoginSession{
 		Username: u.Username,
 		Role:     u.Role,
-		ExpireAt: time.Now().Add(24 * time.Hour),
+		ExpireAt: time.Now().Add(sessionTTL),
 	}
 	return token, true
 }

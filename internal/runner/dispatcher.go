@@ -29,6 +29,7 @@ type Dispatcher struct {
 	assigned     map[string]int   // runnerId → 已派发未收尾
 	runningCount map[string]int   // runnerId → 最近心跳上报
 	uptimeMs     map[string]int64 // runnerId → 最近心跳上报的 uptime
+	reportedCap  map[string]int   // runnerId → 最近心跳上报的 capacity（RUNNER_MAX_CONCURRENT）
 	rrCursor     int              // 并列负载时的轮询游标
 
 	stop chan struct{}
@@ -44,6 +45,7 @@ func NewDispatcher(s *store.Store, cfg *config.Config) (*Dispatcher, error) {
 		assigned:     make(map[string]int),
 		runningCount: make(map[string]int),
 		uptimeMs:     make(map[string]int64),
+		reportedCap:  make(map[string]int),
 		stop:         make(chan struct{}),
 	}
 
@@ -117,6 +119,7 @@ func (d *Dispatcher) heartbeatOnce() {
 		d.mu.Lock()
 		d.runningCount[r.ID] = st.RunningCount
 		d.uptimeMs[r.ID] = st.UptimeMs
+		d.reportedCap[r.ID] = st.Capacity
 		d.mu.Unlock()
 		d.store.HeartbeatRunner(r.ID)
 	}
@@ -215,6 +218,83 @@ func (d *Dispatcher) GetRunnerByID(id string) *store.Runner {
 	return r
 }
 
+// RunnerOverview 监控页用的 runner 概览（与 dp-agt 的 getRunnersOverview 字段对齐）。
+type RunnerOverview struct {
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	Addr              string `json:"addr"`
+	Capacity          int    `json:"capacity"`
+	Status            string `json:"status"`
+	RunningCount      int    `json:"running_count"`
+	Assigned          int    `json:"assigned"`
+	Busy              int    `json:"busy"`
+	FreeSlots         int    `json:"free_slots"`
+	ReportedCapacity  *int   `json:"reported_capacity"`
+	LastHeartbeatTs   int64  `json:"last_heartbeat_ts"`
+	HeartbeatAgeMs    *int64 `json:"heartbeat_age_ms"`
+	Stale             bool   `json:"stale"`
+	UptimeMs          int64  `json:"uptime_ms"`
+}
+
+// ListRunnerOverview 返回所有 runner 的监控概览。
+func (d *Dispatcher) ListRunnerOverview() []RunnerOverview {
+	runners, _ := d.store.ListRunners()
+	heartbeatMs := d.cfg.Runner.HeartbeatMs
+	out := make([]RunnerOverview, 0, len(runners))
+	now := time.Now().UnixMilli()
+
+	for _, r := range runners {
+		d.mu.Lock()
+		running := d.runningCount[r.ID]
+		assigned := d.assigned[r.ID]
+		uptime := d.uptimeMs[r.ID]
+		repCap := d.reportedCap[r.ID]
+		d.mu.Unlock()
+
+		busy := running
+		if assigned > busy {
+			busy = assigned
+		}
+		free := r.Capacity - busy
+		if free < 0 {
+			free = 0
+		}
+
+		var heartbeatAge *int64
+		if r.LastHeartbeatTs > 0 {
+			age := now - r.LastHeartbeatTs
+			if age < 0 {
+				age = 0
+			}
+			heartbeatAge = &age
+		}
+		stale := r.Status == "up" && heartbeatAge != nil && *heartbeatAge > int64(heartbeatMs)*3
+
+		var repCapPtr *int
+		if repCap > 0 {
+			repCapPtr = &repCap
+		}
+
+		out = append(out, RunnerOverview{
+			ID:               r.ID,
+			Name:             r.Name,
+			Addr:             r.Addr,
+			Capacity:         r.Capacity,
+			Status:           r.Status,
+			RunningCount:     running,
+			Assigned:         assigned,
+			Busy:             busy,
+			FreeSlots:        free,
+			ReportedCapacity: repCapPtr,
+			LastHeartbeatTs:  r.LastHeartbeatTs,
+			HeartbeatAgeMs:   heartbeatAge,
+			Stale:            stale,
+			UptimeMs:         uptime,
+		})
+	}
+	return out
+}
+
 // StreamRun 派发到指定 runner（长连接 NDJSON 流）。
 func (d *Dispatcher) StreamRun(addr string, req RunRequest, onFrame func(RunFrame), onEnd func(error)) func() {
 	return d.client.StreamRun(addr, req, onFrame, onEnd)
@@ -223,6 +303,11 @@ func (d *Dispatcher) StreamRun(addr string, req RunRequest, onFrame func(RunFram
 // Cancel 取消指定 runner 上的任务。
 func (d *Dispatcher) Cancel(addr, taskID string) (bool, error) {
 	return d.client.Cancel(addr, taskID)
+}
+
+// SyncMemory 把记忆库全量推送到某 runner。
+func (d *Dispatcher) SyncMemory(addr, targetDir string, files map[string]string) error {
+	return d.client.SyncMemory(addr, targetDir, files)
 }
 
 // ProxyGet 会话读/文件浏览的 GET 转发。

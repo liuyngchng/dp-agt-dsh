@@ -13,7 +13,7 @@
 # ---- 服务配置 ----
 server:
   # HTTP/HTTPS 监听端口
-  port: 20002
+  port: 30001
 
   # 调试模式: true=开启(日志更详细), false=关闭(生产环境)
   debug: false
@@ -21,19 +21,41 @@ server:
   # 对外提供服务的IP地址（用于构造回调 URL 等）
   self_ip: 192.168.1.102
 
-  # 对外提供服务的端口（宿主机映射端口，用于构造回调 URL 等）
-  self_port: 20003
-
 # ---- 系统配置 ----
 sys:
-  # 同时执行的任务数上限
-  max_concurrent_tasks: 5
+  # 同时执行的任务数上限。
+  # 多 runner 部署时建议设为各 runner capacity 之和（默认 2 个 runner × 5 = 10），
+  # 否则控制面会因这里太小而派不满各 runner，导致部分 runner 空闲。
+  max_concurrent_tasks: 10
 
   # 任务总数上限 (pending + processing)，超过后拒单返回 code=2002
   max_pending_tasks: 10
 
   # 运行时数据保留天数（task_logs + sdk_traces + sessions 自动清理）
   retention_days: 180
+
+  # 日志按天滚动 + 保留数量
+  log_rolled_count: 30     # 滚动 .log 文件保留数量
+  log_gz_count: 60         # 压缩 .log.gz 文件保留数量
+
+  # 同一 linkid 的 session 最多复用（resume）次数，超过后新建会话
+  session_max_resume: 10
+
+  # 同一 linkid 的 session 最长复用天数（自创建起），超过后新建会话
+  session_max_age_days: 7
+
+  # 会话闲置（自最后活动 updated_ts 起算）超过该天数后自动关闭，不再可 resume
+  session_idle_days: 7
+
+  # SDK 硬超时后，再等这么久仍未结束，看门狗强制中断并落库 failed
+  watchdog_grace_ms: 60000
+
+  # 会话分组依据字段（JSON 根路径，支持点号嵌套，如 docId / user.id）；
+  # 空 = 不复用，每次新建会话。也可在管理后台「系统设置」里动态保存。
+  session_key: ""
+
+  # 列表/详情展示字段（JSON 根路径，支持点号嵌套，如 form_data.标题）；空 = 不显示标题列
+  display_field: ""
 
 # ---- LLM 配置 ----
 # dsh 通过 DeepSeek Harness SDK 子进程调用 LLM。
@@ -50,6 +72,12 @@ llm:
 
   # 默认模型（dsh 内置 catalog: deepseek-flash / deepseek-v4-pro）
   model: "deepseek-v4-pro"
+
+  # 单任务最大 agentic turns（API 往返次数），防无限循环
+  max_turns: 100
+
+  # 推理强度（透传给 DSH SDK，可为空）
+  effort_level: ""
 
   # API 超时（毫秒），单任务最长执行时间
   timeout_ms: 300000
@@ -73,12 +101,16 @@ runner:
   connect_timeout_ms: 5000
   request_timeout_ms: 15000
 
-  # 静态 runner 列表（扩容 = 加容器 + 加这里 + 重启控制面）
-  addresses: []
-  # 示例：
-  #   - name: runner-1
-  #     addr: https://runner-1:21001
-  #     capacity: 5
-  #   - name: runner-2
-  #     addr: https://runner-2:21002
-  #     capacity: 5
+  # 静态 runner 列表（扩容 = 加容器 + 加这里 + 重启控制面）。
+  # 默认 2 个 runner，部署时需与本列表一一对应：
+  #   RUNNER_CONTAINER_NAME=dp-agt-dsh-runner1 RUNNER_PORT=31001 ./build/deploy.sh up runner
+  #   RUNNER_CONTAINER_NAME=dp-agt-dsh-runner2 RUNNER_PORT=31002 ./build/deploy.sh up runner
+  # 单机 llm_net 部署用容器名直连；多机部署把 addr 改成各 runner 宿主机 IP。
+  # capacity 必须与 runner 实际并发（RUNNER_MAX_CONCURRENT，默认 5）一致。
+  addresses:
+    - name: runner-1
+      addr: https://dp-agt-dsh-runner1:31001
+      capacity: 5
+    - name: runner-2
+      addr: https://dp-agt-dsh-runner2:31002
+      capacity: 5

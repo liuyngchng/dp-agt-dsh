@@ -101,7 +101,7 @@
 CREATE TABLE IF NOT EXISTS runners (
   id               TEXT PRIMARY KEY,      -- uuid，控制面启动时稳定生成
   name             TEXT NOT NULL UNIQUE,  -- runner-1
-  addr             TEXT NOT NULL,         -- https://runner-1:21001
+  addr             TEXT NOT NULL,         -- https://runner-1:31001
   capacity         INTEGER NOT NULL DEFAULT 5,
   status           TEXT NOT NULL DEFAULT 'up',  -- up | down
   last_heartbeat_ts INTEGER,
@@ -135,10 +135,10 @@ runner:
   request_timeout_ms: 15000
   addresses:
     - name: runner-1
-      addr: https://runner-1:21001
+      addr: https://runner-1:31001
       capacity: 5
     - name: runner-2
-      addr: https://runner-2:21002
+      addr: https://runner-2:31002
       capacity: 5
 ```
 
@@ -417,7 +417,7 @@ services:
     volumes:
       - ../data:/app/data
     ports:
-      - "20003:20002"
+      - "30001:30001"
     networks: [default, llm_net]
     restart: unless-stopped
 
@@ -428,7 +428,7 @@ services:
     command: ["/app/runner"]
     environment:
       RUNTIME_DIR: /app/runtime
-      RUNNER_PORT: 21001
+      RUNNER_PORT: 31001
       RUNNER_MAX_CONCURRENT: 5
       RUNNER_TOKEN: ${RUNNER_TOKEN}
     volumes:
@@ -437,7 +437,7 @@ services:
       - ../data/runner-home:/app/runtime/dsh-home
       - ../data/logs:/app/runtime/logs
     ports:
-      - "21001:21001"
+      - "31001:31001"
     networks: [default, llm_net]
     restart: unless-stopped
 ```
