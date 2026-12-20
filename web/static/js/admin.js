@@ -607,12 +607,19 @@ function _applyPromptView() {
     if (closeBtn) closeBtn.innerHTML = (!isRender && editing) ? '取消' : '<i class="fas fa-times"></i> 关闭';
 
     if (btn) {
-        const showSwitch = !_promptEditState.readonly && isRender;
+        // 非只读、非编辑态下始终显示切换按钮：
+        //   - 渲染态 → 「编辑」（可编辑文件，管理员）或「源码」（其余文件）
+        //   - 源码态 → 「渲染」（切回渲染预览）
+        const showSwitch = !_promptEditState.readonly && !editing;
         btn.style.display = showSwitch ? 'inline-block' : 'none';
         if (showSwitch) {
-            btn.innerHTML = (_isAdmin && isEditablePromptFile(_promptEditState.file))
-                ? '<i class="fas fa-edit"></i> 编辑'
-                : '<i class="fas fa-code"></i> 源码';
+            if (isRender) {
+                btn.innerHTML = (_isAdmin && isEditablePromptFile(_promptEditState.file))
+                    ? '<i class="fas fa-edit"></i> 编辑'
+                    : '<i class="fas fa-code"></i> 源码';
+            } else {
+                btn.innerHTML = '<i class="fas fa-eye"></i> 渲染';
+            }
         }
     }
 }

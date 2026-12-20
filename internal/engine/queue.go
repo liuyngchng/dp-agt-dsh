@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"sync"
 	"time"
 
@@ -43,10 +42,6 @@ type Queue struct {
 	// sessionChains 按 session_key 串行化：同分组任务排队顺序执行，避免 resume 冲突。
 	sessionChains map[string]chan struct{}
 
-	// dsMu 保护 ds 的懒启动/重建，避免并发任务同时启动多个 dsh 子进程。
-	dsMu sync.Mutex
-	ds   *harness.Client
-
 	// runningSessions 记录运行中任务的 task_id → sessionID，供管理员取消 processing 任务。
 	runningSessions sync.Map
 
@@ -59,7 +54,7 @@ type Queue struct {
 	// cancelled，HasActiveBySessionKey 会放行同分组的新任务，而旧 session 尚未释放。
 	cancelRequested sync.Map
 
-	// dispatcher 控制面侧 runner 调度器（可为 nil，表示无远端 runner，回退本进程执行）。
+	// dispatcher 控制面侧 runner 调度器（本系统统一走 control + runner，必须配置）。
 	dispatcher *runner.Dispatcher
 
 	// runningRemote 记录远端派发中任务的 taskID → runner 地址，供取消时调 runner /cancel。
@@ -85,7 +80,7 @@ func NewQueue(cfg *config.Config, s *store.Store) *Queue {
 	return q
 }
 
-// SetDispatcher 注入 runner 调度器。传入 nil 表示回退本进程执行。
+// SetDispatcher 注入 runner 调度器。未注入或没有可用 runner 时任务会失败。
 func (q *Queue) SetDispatcher(d *runner.Dispatcher) {
 	q.dispatcher = d
 }
@@ -382,9 +377,9 @@ func (q *Queue) processItem(item *QueueItem) {
 	// 标记开始执行：start_at 只在这里写一次，代表「真正开始跑」的时刻；
 	// 排队等待的时间（pending → processing 之间的间隔）由此与 created_at 区分开。
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
-		"status":    string(store.StatusProcessing),
-		"start_at":  store.TimeNowFmt(),
-		"start_ts":  store.TimeNowMs(),
+		"status":   string(store.StatusProcessing),
+		"start_at": store.TimeNowFmt(),
+		"start_ts": store.TimeNowMs(),
 	})
 	slog.Info("processing", "task", taskID, "link", linkID, "path", item.Path)
 
@@ -426,12 +421,16 @@ func (q *Queue) processItem(item *QueueItem) {
 		sessionID = "s-" + taskID
 	}
 
-	// 有远端 runner 则走派发，否则本进程执行。
-	if q.dispatcher != nil && q.dispatcher.HasRemoteRunners() {
-		q.processItemRemote(item, linkID, sessionID, resumeID, rendered, existingSession)
+	// 统一走 control + runner：必须派发到远端 runner 执行。
+	if q.dispatcher == nil {
+		q.failTask(taskID, "未配置 runner 调度器")
 		return
 	}
-	q.processItemLocal(item, linkID, sessionID, resumeID, rendered)
+	if !q.dispatcher.HasRemoteRunners() {
+		q.failTask(taskID, "无可用 runner")
+		return
+	}
+	q.processItemRemote(item, linkID, sessionID, resumeID, rendered, existingSession)
 }
 
 // processItemRemote 经 dispatcher 派发到 runner 执行（控制面 + 多 runner 模式）。
@@ -479,7 +478,7 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 			TimeoutMs:                  q.cfg.LLM.TimeoutMs,
 			DisableNonessentialTraffic: q.cfg.LLM.DisableNonessentialTraffic,
 		},
-		Env: q.buildRunnerEnv(),
+		Env: q.BuildRunnerEnv(),
 	}
 
 	var allEvents []harness.SessionEvent
@@ -652,8 +651,9 @@ func (q *Queue) cancelNotify(taskID string) <-chan struct{} {
 	return ch
 }
 
-// buildRunnerEnv 构造派发给 runner 的 env（LLM 认证 + 业务变量）。
-func (q *Queue) buildRunnerEnv() map[string]string {
+// BuildRunnerEnv 构造派发给 runner 的 env（LLM 认证 + 业务变量）。
+// 导出给 gateway 的会话续聊 / 新建聊天复用。
+func (q *Queue) BuildRunnerEnv() map[string]string {
 	env := BuildBusinessEnv(q.store.GetAllConfigPlain())
 	if q.cfg.LLM.BaseURL != "" {
 		env["DEEPSEEK_BASE_URL"] = q.cfg.LLM.BaseURL
@@ -662,259 +662,6 @@ func (q *Queue) buildRunnerEnv() map[string]string {
 		env["DEEPSEEK_API_KEY"] = q.cfg.LLM.AuthToken
 	}
 	return env
-}
-
-// processItemLocal 本进程执行（单实例模式 / 无远端 runner 时）。
-func (q *Queue) processItemLocal(item *QueueItem, linkID, sessionID, resumeID, rendered string) {
-	taskID := item.TaskID
-
-	_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
-	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
-
-	// 创建/复用 workdir（按 sessionID 命名，位于 runtime/tasks，不落在 data/ 挂载卷内）
-	runtimeTasksDir := q.cfg.RuntimeTasksDir()
-	if err := os.MkdirAll(runtimeTasksDir, 0755); err != nil {
-		q.failTask(taskID, "创建运行时目录失败: "+err.Error())
-		return
-	}
-	workDir := SessionWorkDir(runtimeTasksDir, sessionID)
-	_, err := BuildTaskDir(workDir, q.store, q.cfg.RawConfig(), q.cfg.Sys.DataDir)
-	if err != nil {
-		q.failTask(taskID, "创建工作目录失败: "+err.Error())
-		return
-	}
-
-	// 启动 dsh
-	if err := q.ensureDSH(); err != nil {
-		q.failTask(taskID, "启动 dsh 运行时失败: "+err.Error())
-		return
-	}
-
-	// 获取 stable 的 ds 引用（ensureDSH 成功后，ds 在 dsMu 保护下为非 nil）。
-	q.dsMu.Lock()
-	ds := q.ds
-	q.dsMu.Unlock()
-
-	// resume 或新建
-	if resumeID != "" {
-		if err := ds.ResumeSession(resumeID); err != nil {
-			slog.Warn("resume failed, starting fresh", "session", resumeID, "err", err)
-			sessionID = "s-" + taskID
-			_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
-			_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
-		}
-	} else {
-		// 新 session：显式用 session/new + cwd 创建，让工作目录一开始就正确。
-		realID, err := ds.NewSession(workDir)
-		if err != nil {
-			slog.Warn("session/new failed, falling back to prompt-time create", "session", sessionID, "err", err)
-		} else {
-			sessionID = realID
-			_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
-			_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"session_id": sessionID})
-		}
-	}
-
-	q.runningSessions.Store(taskID, sessionID)
-	defer q.runningSessions.Delete(taskID)
-	defer q.cancelRequested.Delete(taskID)
-
-	if v, ok := q.inflight.Load(taskID); ok && v == true {
-		_ = ds.CancelSession(sessionID)
-		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
-			"status":        string(store.StatusCancelled),
-			"error_message": "任务已被管理员取消",
-			"finished_at":   store.TimeNowFmt(),
-			"finished_ts":   store.TimeNowMs(),
-		})
-		PublishStream(sessionID, harness.Notification{Method: "end"})
-		slog.Info("task cancelled just before execution", "task", taskID, "link", linkID)
-		return
-	}
-
-	// 兜底切换 session 的工作目录
-	if err := ds.SetWorkingDirectory(sessionID, workDir); err != nil {
-		q.failTask(taskID, "设置工作目录失败: "+err.Error())
-		return
-	}
-
-	var allEvents []harness.SessionEvent
-	var lastPersist time.Time
-	var result *harness.RunResult
-
-	// 滑动超时：连续 timeout_ms 无任何通知则中断（对齐 dp-agt 语义）。
-	hardTimeout := time.Duration(q.cfg.LLM.TimeoutMs) * time.Millisecond
-	var localTimeoutCh chan struct{}
-	if hardTimeout > 0 {
-		localTimeoutCh = make(chan struct{})
-		var mu sync.Mutex
-		var timer *time.Timer
-		stopTimer := func() {
-			mu.Lock()
-			if timer != nil {
-				timer.Stop()
-			}
-			mu.Unlock()
-		}
-		resetLocal := func() {
-			mu.Lock()
-			if timer != nil {
-				timer.Stop()
-			}
-			timer = time.AfterFunc(hardTimeout, func() {
-				_ = ds.CancelSession(sessionID)
-				close(localTimeoutCh)
-			})
-			mu.Unlock()
-		}
-		resetLocal()
-		defer stopTimer()
-
-		runDone := make(chan struct{})
-		var runResult *harness.RunResult
-		var runErr error
-		go func() {
-			runResult, runErr = ds.Run(sessionID, rendered, func(n harness.Notification) {
-				resetLocal()
-				PublishStream(sessionID, n)
-				if n.Method == "session.event" {
-					if ev, ok := n.Payload["event"].(map[string]interface{}); ok {
-						allEvents = append(allEvents, harness.SessionEvent{
-							Type: getStr(ev, "type"),
-							Data: getMap(ev, "data"),
-							Time: getInt64(ev, "time"),
-						})
-						if time.Since(lastPersist) >= time.Second {
-							if trace, err := json.Marshal(allEvents); err == nil {
-								_ = q.store.UpsertSdkTrace(taskID, string(trace))
-							}
-							lastPersist = time.Now()
-						}
-					}
-				}
-			})
-			close(runDone)
-		}()
-
-		select {
-		case <-runDone:
-			result = runResult
-			err = runErr
-		case <-localTimeoutCh:
-			// 看门狗触发：等待 Run 返回（CancelSession 应尽快结束），取回结果。
-			<-runDone
-			result = runResult
-			err = runErr
-			if err == nil {
-				err = fmt.Errorf("SDK 无活动超时（连续 %dms 未收到任何消息），已强制中断", q.cfg.LLM.TimeoutMs)
-			}
-		}
-	} else {
-		result, err = ds.Run(sessionID, rendered, func(n harness.Notification) {
-			PublishStream(sessionID, n)
-
-			if n.Method == "session.event" {
-				if ev, ok := n.Payload["event"].(map[string]interface{}); ok {
-					allEvents = append(allEvents, harness.SessionEvent{
-						Type: getStr(ev, "type"),
-						Data: getMap(ev, "data"),
-						Time: getInt64(ev, "time"),
-					})
-					if time.Since(lastPersist) >= time.Second {
-						if trace, err := json.Marshal(allEvents); err == nil {
-							_ = q.store.UpsertSdkTrace(taskID, string(trace))
-						}
-						lastPersist = time.Now()
-					}
-				}
-			}
-		})
-	}
-
-	// 检查任务是否在运行期间被管理员取消。
-	// 取消标记来自内存 cancelRequested（CancelTask 置位），而非 DB 状态：
-	// 取消期间 DB 仍需保持 processing，避免同 session_key 串行链被错误放行。
-	if _, ok := q.cancelRequested.Load(taskID); ok {
-		trace, _ := json.Marshal(allEvents)
-		_ = q.store.UpsertSdkTrace(taskID, string(trace))
-		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
-			"status":        string(store.StatusCancelled),
-			"session_id":    sessionID,
-			"sdk_output":    "",
-			"error_message": "任务已被管理员停止",
-			"finished_at":   store.TimeNowFmt(),
-			"finished_ts":   store.TimeNowMs(),
-		})
-		PublishStream(sessionID, harness.Notification{Method: "end"})
-		slog.Info("task cancelled", "task", taskID, "link", linkID)
-		return
-	}
-
-	if err != nil {
-		trace, _ := json.Marshal(allEvents)
-		_ = q.store.UpsertSdkTrace(taskID, string(trace))
-		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
-			"status":        string(store.StatusFailed),
-			"session_id":    sessionID,
-			"sdk_output":    "",
-			"error_message": err.Error(),
-			"finished_at":   store.TimeNowFmt(),
-			"finished_ts":   store.TimeNowMs(),
-		})
-		PublishStream(sessionID, harness.Notification{Method: "end"})
-		slog.Error("task failed", "task", taskID, "link", linkID, "err", err)
-		return
-	}
-
-	// 成功
-	_ = q.store.UpsertSessionByKey(sessionID, item.SessionKey)
-	trace, _ := json.Marshal(result.Events)
-	_ = q.store.UpsertSdkTrace(taskID, string(trace))
-	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
-		"session_id":  sessionID,
-		"sdk_output":  result.FinalResponse,
-		"status":      string(store.StatusCompleted),
-		"finished_at": store.TimeNowFmt(),
-		"finished_ts": store.TimeNowMs(),
-	})
-
-	PublishStream(sessionID, harness.Notification{Method: "end"})
-	slog.Info("task completed", "task", taskID, "link", linkID)
-}
-
-func (q *Queue) ensureDSH() error {
-	q.dsMu.Lock()
-	defer q.dsMu.Unlock()
-
-	if q.ds != nil && q.ds.IsAlive() {
-		return nil
-	}
-
-	if q.ds != nil {
-		slog.Warn("dsh process exited unexpectedly, restarting", "task_affected", "recovering")
-		_ = q.ds.Close()
-		q.ds = nil
-	}
-
-	ds := harness.NewClient(q.cfg.LLM)
-	ds.SetExtraEnv(BuildBusinessEnv(q.store.GetAllConfigPlain()))
-	if err := ds.Start(); err != nil {
-		return err
-	}
-	q.ds = ds
-	return nil
-}
-
-// DSH 返回共享的 dsh 客户端（懒启动），供会话续聊复用，
-// 避免另起一个 harness.Client 去 resume 已被任务队列持有的 session。
-func (q *Queue) DSH() (*harness.Client, error) {
-	if err := q.ensureDSH(); err != nil {
-		return nil, err
-	}
-	q.dsMu.Lock()
-	ds := q.ds
-	q.dsMu.Unlock()
-	return ds, nil
 }
 
 func (q *Queue) failTask(taskID, errMsg string) {
@@ -1043,11 +790,11 @@ func (q *Queue) GetPendingCount() int {
 
 // CancelTask 取消一个任务（支持 pending、inflight 过渡期和 processing）。
 func (q *Queue) CancelTask(taskID string) string {
-	// 1) 处理中的任务：置取消标记并中断 SDK（远端走 runner /cancel，本地走 ds.CancelSession）。
+	// 1) 处理中的任务：置取消标记并中断 SDK（远端走 runner /cancel）。
 	// 不立即写 DB 为 cancelled——那样会在 ds.Run 尚未返回、session 尚未释放前就
 	// 让同 session_key 的新任务进入执行，造成重叠。真正的 cancelled 落库
 	// 在 processItem 里 ds.Run 返回后完成。
-	if sessionID, ok := q.runningSessions.Load(taskID); ok {
+	if _, ok := q.runningSessions.Load(taskID); ok {
 		q.cancelRequested.Store(taskID, true)
 		// 远端派发中：调 runner /cancel。
 		if addr, ok := q.runningRemote.Load(taskID); ok {
@@ -1057,15 +804,6 @@ func (q *Queue) CancelTask(taskID string) string {
 				}
 			}
 			return "processing"
-		}
-		// 本地执行中。
-		q.dsMu.Lock()
-		ds := q.ds
-		q.dsMu.Unlock()
-		if ds != nil {
-			if err := ds.CancelSession(sessionID.(string)); err != nil {
-				slog.Warn("cancel session failed", "task", taskID, "session", sessionID, "err", err)
-			}
 		}
 		return "processing"
 	}

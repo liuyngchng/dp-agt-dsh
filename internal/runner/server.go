@@ -20,12 +20,13 @@ import (
 // Server 是 runner 进程的 HTTP 服务端。
 //
 // 只暴露内网接口，供控制面派发任务：
-//   POST /run              长连接，NDJSON 回传 SDK 消息流 + 结果
-//   POST /cancel           取消某个任务
-//   POST /sync-memory      全量同步记忆库 .md 文件
-//   GET  /status           心跳/容量上报
-//   GET  /session/:sid/*   会话历史 / 文件浏览 / 下载
-//   DELETE /session/:sid   取消该 linkid 任务 + 删 workdir + 删会话历史
+//
+//	POST /run              长连接，NDJSON 回传 SDK 消息流 + 结果
+//	POST /cancel           取消某个任务
+//	POST /sync-memory      全量同步记忆库 .md 文件
+//	GET  /status           心跳/容量上报
+//	GET  /session/:sid/*   会话历史 / 文件浏览 / 下载
+//	DELETE /session/:sid   取消该 linkid 任务 + 删 workdir + 删会话历史
 //
 // runner 不读 SQLite、不读 prompts/、不读 prompt_config、不读 secrets.key。
 type Server struct {
@@ -238,18 +239,21 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleSessionMessages 读会话历史（解压本地 zstd）。
+// handleSessionMessages 读会话历史（解压本地 zstd），并转换为前端可渲染的消息列表。
 func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request, sessionID string) {
 	events, err := ReadSessionHistory(s.Executor.DshHome, sessionID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"error": "读取会话历史失败: " + err.Error()})
 		return
 	}
+	messages := ConvertSessionEventsToFrontend(events)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"code": 0,
 		"data": map[string]interface{}{
 			"session_id": sessionID,
-			"events":     events,
+			"messages":   messages,
+			// 保留原始事件，便于诊断或后续扩展（含 raw 原始 JSON）。
+			"events": events,
 		},
 	})
 }

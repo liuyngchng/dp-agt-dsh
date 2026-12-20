@@ -25,6 +25,7 @@ import (
 	"dp-agt-dsh/internal/config"
 	"dp-agt-dsh/internal/engine"
 	"dp-agt-dsh/internal/harness"
+	"dp-agt-dsh/internal/runner"
 	"dp-agt-dsh/internal/store"
 )
 
@@ -160,12 +161,10 @@ func (h *AdminHandler) HandleServerInfo(w http.ResponseWriter, r *http.Request) 
 
 // HandleMonitor 运行监控：队列状态 + runner 状态。
 func (h *AdminHandler) HandleMonitor(w http.ResponseWriter, r *http.Request) {
-	mode := "local"
+	mode := "no-runner"
 	var runners interface{} = []interface{}{}
 	if d := h.queue.Dispatcher(); d != nil {
-		if d.HasRemoteRunners() {
-			mode = "cluster"
-		}
+		mode = "cluster"
 		runners = d.ListRunnerOverview()
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 0, "data": map[string]interface{}{
@@ -367,7 +366,7 @@ func (h *AdminHandler) HandleAdminTasks(w http.ResponseWriter, r *http.Request) 
 				sessionStatus = "closed"
 			}
 		}
-		runnerName := "本机"
+		runnerName := "-"
 		if t.RunnerID != "" {
 			if r, _ := h.store.GetRunner(t.RunnerID); r != nil {
 				runnerName = r.Name
@@ -509,14 +508,40 @@ func (h *AdminHandler) HandleSessionStream(w http.ResponseWriter, r *http.Reques
 	}
 }
 
-// getSessionSnapshot 从 sdk_trace 读取已有消息，组装 snapshot
+// getSessionSnapshot 组装 stream 订阅连接时下发的历史快照。
 func (h *AdminHandler) getSessionSnapshot(sessionID string) map[string]interface{} {
-	rawEvents := h.loadSessionEvents(sessionID)
-	messages := convertEventsToFrontend(rawEvents)
 	return map[string]interface{}{
 		"type":     "snapshot",
-		"messages": messages,
+		"messages": h.fetchSessionSnapshotMessages(sessionID),
 	}
+}
+
+// fetchSessionSnapshotMessages 返回某 session 的历史消息：
+// 远端 runner → 代理读 runner 完整历史；runner 不可达 → 退回 sdk_trace 合并。
+func (h *AdminHandler) fetchSessionSnapshotMessages(sessionID string) []map[string]interface{} {
+	if session, _ := h.store.GetSession(sessionID); session != nil && session.RunnerID != "" {
+		if d := h.queue.Dispatcher(); d != nil {
+			if r := d.GetRunnerByID(session.RunnerID); r != nil && r.Status == "up" {
+				if code, body, err := d.ProxyGet(r.Addr, "/session/"+sessionID+"/messages"); err == nil && code == http.StatusOK {
+					var parsed struct {
+						Data struct {
+							Messages []map[string]interface{} `json:"messages"`
+						} `json:"data"`
+					}
+					if json.Unmarshal(body, &parsed) == nil && len(parsed.Data.Messages) > 0 {
+						return parsed.Data.Messages
+					}
+				}
+			}
+		}
+	}
+	return h.sdkTraceSessionMessages(sessionID)
+}
+
+// sdkTraceSessionMessages 从 sdk_trace 合并该 session 的历史消息（runner 不可达时的兜底）。
+func (h *AdminHandler) sdkTraceSessionMessages(sessionID string) []map[string]interface{} {
+	rawEvents := h.loadSessionEvents(sessionID)
+	return convertEventsToFrontend(rawEvents)
 }
 
 // loadSessionEvents 从 DB 反序列化 session 对应的全部 sdk_trace。
@@ -2017,8 +2042,8 @@ func (h *AdminHandler) HandleSessionMessages(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	rawEvents := h.loadSessionEvents(sessionID)
-	messages := convertEventsToFrontend(rawEvents)
+	// runner 不可达时的兜底：从 sdk_trace 合并该 session 的历史消息。
+	messages := h.sdkTraceSessionMessages(sessionID)
 
 	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{
 		"session_id": sessionID,
@@ -2406,7 +2431,7 @@ func imageMime(ext string) string {
 	return "application/octet-stream"
 }
 
-// HandleSessionChat 会话续聊（debug 用）：复用原 session 上下文发送消息 SSE 流
+// HandleSessionChat 会话续聊（debug 用）：复用原 session 上下文，派发回持有该 session 的 runner 执行。
 func (h *AdminHandler) HandleSessionChat(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	// path = /admin/sessions/:session_id/chat
@@ -2441,42 +2466,11 @@ func (h *AdminHandler) HandleSessionChat(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	// 复用任务队列共享的 dsh 客户端，避免新起 harness.Client 去 resume 已被持有的 session
-	ds, err := h.queue.DSH()
-	if err != nil {
-		sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": "启动运行时失败: " + err.Error()})
-		return
-	}
-
-	// resume session（同一客户端内，session 若已打开会报 already owned，忽略即可继续对话）
-	if err := ds.ResumeSession(sessionID); err != nil {
-		// 已打开则说明上下文已就绪，直接继续
-		if !strings.Contains(err.Error(), "already owned") {
-			sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": "恢复会话失败: " + err.Error()})
-			return
-		}
-	}
-
-	// 切到该 session 对应的工作目录（与任务处理时一致）
-	workDir := engine.SessionWorkDir(h.cfg.RuntimeTasksDir(), sessionID)
-	if err := ds.SetWorkingDirectory(sessionID, workDir); err != nil {
-		slog.Warn("chat set working directory failed", "session", sessionID, "workdir", workDir, "err", err)
-	}
-
-	// run query with stream
-	_, err = ds.Run(sessionID, body.Message, func(n harness.Notification) {
-		data, _ := json.Marshal(n)
-		fmt.Fprintf(w, "data: %s\n\n", string(data))
-		flusher.Flush()
-	})
-	if err != nil {
-		sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": err.Error()})
-		return
-	}
-	sendSSEEvent(w, flusher, map[string]interface{}{"type": "end"})
+	// 续聊必须派回持有该 session 的 runner：session 历史与 workdir 都在那台 runner 本地。
+	h.streamChatOnRunner(w, flusher, r, sessionID, session.SessionKey, session.RunnerID, sessionID, body.Message)
 }
 
-// HandleChatNew 新建聊天：不绑定公文，发送首条消息并流式返回，session 由 dsh 真实创建
+// HandleChatNew 新建聊天：不绑定公文，发送首条消息并流式返回。新 session 在 runner 上创建。
 func (h *AdminHandler) HandleChatNew(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Message string `json:"message"`
@@ -2492,60 +2486,113 @@ func (h *AdminHandler) HandleChatNew(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	linkid := "chat-" + newToken()[:8]
-	sessionID := "s-" + linkid
-
-	// 会话工作目录按 sessionID 命名，位于 runtime/tasks（不落在 data/ 挂载卷内）
-	runtimeTasksDir := h.cfg.RuntimeTasksDir()
-	if err := os.MkdirAll(runtimeTasksDir, 0755); err != nil {
-		writeJSON(w, 500, resp(5000, "创建运行时目录失败: "+err.Error(), "", "", nil))
-		return
-	}
-	workDir := engine.SessionWorkDir(runtimeTasksDir, sessionID)
-
-	// 创建目录 + 写入 CLAUDE.md（仅在目录中无 CLAUDE.md 时写入）
-	if _, err := engine.BuildTaskDir(workDir, h.store, h.cfg.RawConfig(), h.cfg.Sys.DataDir); err != nil {
-		writeJSON(w, 500, resp(5000, "创建工作目录失败: "+err.Error(), "", "", nil))
-		return
-	}
-
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ds := harness.NewClient(h.cfg.LLM)
-	ds.SetExtraEnv(engine.BuildBusinessEnv(h.store.GetAllConfigPlain()))
-	if err := ds.Start(); err != nil {
-		sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": "启动运行时失败: " + err.Error()})
+	linkid := "chat-" + newToken()[:8]
+	sessionID := "s-" + linkid
+
+	// 新聊天会话不复用业务上下文：session_key 为空，每次独立会话。
+	h.streamChatOnRunner(w, flusher, r, sessionID, "", "", "", body.Message)
+}
+
+// streamChatOnRunner 把聊天（新建/续聊）派发到 runner 并流式转发为前端可渲染的 SSE。
+//
+//   - sessionID 为控制面预生成的会话 id（新建与续聊都复用该 id 作为 runner 工作目录名）。
+//   - resumeID 非空时，runner 先 session/resume 恢复历史上下文；为空则新建。
+//   - runnerID 非空表示会话亲和（续聊），优先派回该 runner。
+func (h *AdminHandler) streamChatOnRunner(w http.ResponseWriter, flusher http.Flusher, r *http.Request, sessionID, sessionKey, preferredRunnerID, resumeID, message string) {
+	d := h.queue.Dispatcher()
+	if d == nil {
+		sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": "未配置 runner 调度器"})
 		return
 	}
-	defer ds.Close()
-
-	// 会话首次使用时，先切到其专属工作目录（SDK 会在该会话首次 prompt 时创建 session）
-	if err := ds.SetWorkingDirectory(sessionID, workDir); err != nil {
-		sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": "设置工作目录失败: " + err.Error()})
+	selected := d.SelectRunner(preferredRunnerID)
+	if selected == nil {
+		sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": "无可用 runner"})
 		return
 	}
 
-	capturedSessionId := ""
-	result, err := ds.Run(sessionID, body.Message, func(n harness.Notification) {
-		if n.Method == "session.event" {
-			if sid, _ := n.Payload["sessionId"].(string); sid != "" && capturedSessionId == "" {
-				capturedSessionId = sid
-				// 聊天会话不复用业务上下文：session_key 为空，每次独立会话。
-				_ = h.store.UpsertSessionByKey(sid, "")
+	// 新建聊天需要下发 CLAUDE.md 内容（runner 侧仅在文件缺失时写盘）；
+	// 续聊不覆盖既有 CLAUDE.md。
+	claudeMd := ""
+	if resumeID == "" {
+		claudeMd = engine.BuildClaudeMdContent(h.store, h.cfg.RawConfig(), h.cfg.Sys.DataDir)
+	}
+
+	req := runner.RunRequest{
+		TaskID:          "chat-" + newToken()[:8],
+		LinkID:          sessionID,
+		SessionID:       sessionID,
+		Prompt:          message,
+		ClaudeMd:        claudeMd,
+		ResumeSessionID: resumeID,
+		WorkdirHint:     runner.SanitizeDirName(sessionID),
+		SDKOptions: runner.SDKOptions{
+			Model:                      h.cfg.LLM.Model,
+			TimeoutMs:                  h.cfg.LLM.TimeoutMs,
+			DisableNonessentialTraffic: h.cfg.LLM.DisableNonessentialTraffic,
+		},
+		Env: h.queue.BuildRunnerEnv(),
+	}
+
+	d.MarkDispatched(selected.ID)
+	defer d.MarkFinished(selected.ID)
+
+	// onFrame 与 onEnd 由 StreamRun 的同一读取 goroutine 串行调用，无需加锁。
+	endSessionID := ""
+	resultErr := ""
+
+	done := make(chan struct{})
+	abort := d.StreamRun(selected.Addr, req, func(frame runner.RunFrame) {
+		switch frame.Type {
+		case "session":
+			if frame.SessionID != "" {
+				endSessionID = frame.SessionID
+				_ = h.store.UpsertSessionByKey(frame.SessionID, sessionKey, selected.ID)
+			}
+		case "resume_gone":
+			if frame.SessionID != "" {
+				_ = h.store.CloseSession(frame.SessionID)
+			}
+		case "msg":
+			var n harness.Notification
+			if err := json.Unmarshal(frame.Notification, &n); err == nil {
+				for _, m := range notificationToFrontend(n) {
+					sendSSEEvent(w, flusher, m)
+				}
+			}
+		case "result":
+			if frame.Result != nil {
+				if frame.Result.SessionID != "" {
+					endSessionID = frame.Result.SessionID
+				}
+				if frame.Result.ErrorMessage != "" {
+					resultErr = frame.Result.ErrorMessage
+				}
 			}
 		}
-		data, _ := json.Marshal(n)
-		fmt.Fprintf(w, "data: %s\n\n", string(data))
-		flusher.Flush()
+	}, func(err error) {
+		defer close(done)
+		if resultErr != "" {
+			sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": resultErr})
+			return
+		}
+		if err != nil {
+			sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": err.Error()})
+			return
+		}
+		sendSSEEvent(w, flusher, map[string]interface{}{"type": "end", "session_id": endSessionID})
 	})
-	if err != nil {
-		sendSSEEvent(w, flusher, map[string]interface{}{"type": "error", "message": err.Error()})
-		return
+
+	// 等待流结束；客户端断开则中止 runner 上的任务并等其收尾。
+	select {
+	case <-r.Context().Done():
+		abort()
+		<-done
+	case <-done:
 	}
-	_ = result
-	sendSSEEvent(w, flusher, map[string]interface{}{"type": "end", "session_id": capturedSessionId, "linkid": linkid})
 }
 
 // ── 服务器信息（公开） ──

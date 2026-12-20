@@ -18,8 +18,7 @@ import (
 // - selectRunner(linkid, preferredRunnerId)：优先 session 亲和，否则选负载最低的 up runner
 // - 内存 assigned 计数（派发 +1 / 收尾 -1）
 //
-// 单实例回退：cfg.runner.addresses 为空时，dispatcher 退化为「本进程执行」，
-// 由调用方（Queue）判断 hasRemoteRunners() 决定走本地还是远端。
+// cfg.runner.addresses 为空时 dispatcher 无 runner 可调度，Queue 会把任务标记为失败。
 type Dispatcher struct {
 	store  *store.Store
 	cfg    *config.Config
@@ -70,7 +69,7 @@ func NewDispatcher(s *store.Store, cfg *config.Config) (*Dispatcher, error) {
 	}
 	slog.Info("dispatcher_initialized", "runners", len(synced))
 
-	// 无远端 runner 时不启动心跳（回退本进程执行）。
+	// 无远端 runner 时不启动心跳。
 	if len(synced) == 0 {
 		return d, nil
 	}
@@ -83,7 +82,7 @@ func (d *Dispatcher) Close() {
 	d.once.Do(func() { close(d.stop) })
 }
 
-// HasRemoteRunners 是否有可用的远端 runner（无则回退本进程执行）。
+// HasRemoteRunners 是否有可用的远端 runner。
 func (d *Dispatcher) HasRemoteRunners() bool {
 	return len(d.listUp()) > 0
 }
@@ -220,20 +219,20 @@ func (d *Dispatcher) GetRunnerByID(id string) *store.Runner {
 
 // RunnerOverview 监控页用的 runner 概览（与 dp-agt 的 getRunnersOverview 字段对齐）。
 type RunnerOverview struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	Addr              string `json:"addr"`
-	Capacity          int    `json:"capacity"`
-	Status            string `json:"status"`
-	RunningCount      int    `json:"running_count"`
-	Assigned          int    `json:"assigned"`
-	Busy              int    `json:"busy"`
-	FreeSlots         int    `json:"free_slots"`
-	ReportedCapacity  *int   `json:"reported_capacity"`
-	LastHeartbeatTs   int64  `json:"last_heartbeat_ts"`
-	HeartbeatAgeMs    *int64 `json:"heartbeat_age_ms"`
-	Stale             bool   `json:"stale"`
-	UptimeMs          int64  `json:"uptime_ms"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Addr             string `json:"addr"`
+	Capacity         int    `json:"capacity"`
+	Status           string `json:"status"`
+	RunningCount     int    `json:"running_count"`
+	Assigned         int    `json:"assigned"`
+	Busy             int    `json:"busy"`
+	FreeSlots        int    `json:"free_slots"`
+	ReportedCapacity *int   `json:"reported_capacity"`
+	LastHeartbeatTs  int64  `json:"last_heartbeat_ts"`
+	HeartbeatAgeMs   *int64 `json:"heartbeat_age_ms"`
+	Stale            bool   `json:"stale"`
+	UptimeMs         int64  `json:"uptime_ms"`
 }
 
 // ListRunnerOverview 返回所有 runner 的监控概览。

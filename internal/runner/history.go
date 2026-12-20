@@ -13,10 +13,11 @@ import (
 )
 
 // SessionEvent 是 DSH session transcript（session.v4.jsonl.zstd）里的一行事件。
-// 保留原始 JSON 结构，供控制面会话记录使用；仅解析出类型字段用于过滤。
+// Raw 保留整行原始 JSON（与 Type 同时暴露，控制面按 type 决定如何渲染；
+// type 与 Raw 会被序列化到 /session/:sid/messages 响应里供控制面使用）。
 type SessionEvent struct {
 	Type string          `json:"type"`
-	Raw  json.RawMessage `json:"-"`
+	Raw  json.RawMessage `json:"raw"`
 }
 
 // ReadSessionHistory 读取 DSH 落盘的会话历史（session.v4.jsonl.zstd）。
