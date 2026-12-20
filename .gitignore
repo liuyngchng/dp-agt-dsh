@@ -15,19 +15,25 @@ data/cfg.yml
 data/*.csv
 data/mock.json
 data/mock1.json
+data/.runner-env
 data/logs/
 data/tasks/
 data/dsh-home/
 data/memory/
 prompts.zip
 prompts/doc
+prompts/doc1
 prompts/dept
 
 # 会话工作目录（本地运行；容器内为 /app/runtime/tasks，不映射）
 runtime/
 
-# HTTPS 证书（build.sh 自动生成，与 dp-agt 对齐）
-deploy/certs/
+# 部署构建产物（build.sh 每次重建 deploy/：HTTPS 证书、历史交付内容等）
+deploy/
+
+# 交付产物（delivery.sh 导出到项目根的 tar/tar.gz）
+*.tar
+*.tar.gz
 
 # Go
 

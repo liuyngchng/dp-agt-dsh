@@ -4,16 +4,21 @@
 # 已编译好的二进制（容器内会重新构建）
 dp-agt-dsh
 
-# 运行时数据（容器挂载卷，不进镜像）
-# cfg.csv.template / mock.json 为静态种子资源，随镜像打进 /app/assets（第 2 类）
-data/*.db
-data/*.db-shm
-data/*.db-wal
-data/secrets.key
-data/cfg.yml
-data/logs/
-data/tasks/
-data/dsh-home/
+# 运行时数据（容器挂载卷，不进镜像）——用 data/* 全排除 + 白名单放行静态种子资源。
+# 这样 data/cfg.yml（真实配置，含 Token/网关地址）、data/secrets.key、
+# data/.runner-env（含 RUNNER_TOKEN 明文）、data/logs、data/memory（可能含真实单位名）
+# 等敏感内容都不会被 COPY . . 带进 build context。
+data/*
+!data/cfg.yml.template
+!data/cfg.csv.template
+!data/mock.json
+
+# 会话工作目录（本地运行时，可能含公文临时文件，不进镜像/build context）
+runtime/
+
+# 交付产物（delivery.sh 导出到项目根，不进镜像/build context）
+*.tar
+*.tar.gz
 
 # VCS / IDE
 .git/
@@ -28,4 +33,6 @@ data/dsh-home/
 build/Dockerfile
 build/build.sh
 build/deploy.sh
+build/deploy-host.sh
+build/delivery.sh
 build/fetch-dsh-runtime.sh
