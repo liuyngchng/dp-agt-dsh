@@ -5,6 +5,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -115,9 +118,15 @@ func (h *AdminHandler) HandleNav(w http.ResponseWriter, r *http.Request) {
 	tabs := []tab{}
 	if isAdmin {
 		tabs = append(tabs,
+			tab{"paths", "fa-list", "访问路径"},
 			tab{"interfaces", "fa-brain", "模板管理"},
 			tab{"memory", "fa-memory", "记忆管理"},
 			tab{"simulate", "fa-flask", "操作模拟"},
+			tab{"tasks", "fa-list-alt", "任务监控"},
+		)
+	} else {
+		tabs = append(tabs,
+			tab{"paths", "fa-list", "访问路径"},
 			tab{"tasks", "fa-list-alt", "任务监控"},
 		)
 	}
@@ -130,10 +139,7 @@ func (h *AdminHandler) HandleNav(w http.ResponseWriter, r *http.Request) {
 			tab{"users", "fa-users", "用户管理"},
 		)
 	}
-	defaultTab := "audit"
-	if isAdmin {
-		defaultTab = "interfaces"
-	}
+	defaultTab := "paths"
 	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 0, "data": map[string]interface{}{
 		"role": role, "default_tab": defaultTab, "tabs": tabs,
 	}})
@@ -189,20 +195,69 @@ func (h *AdminHandler) HandlePromptRefresh(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, resp(0, "提示词缓存已刷新", "", "", map[string]interface{}{"count": len(promptFiles)}))
 }
 
+// HandleDocUtilCacheClear 清空 doc-util 文档解析服务的持久化缓存（控制面代理转发）。
+func (h *AdminHandler) HandleDocUtilCacheClear(w http.ResponseWriter, r *http.Request) {
+	baseURL, ok := h.store.GetConfigPlain("doc.doc_util_url")
+	if !ok || baseURL == "" {
+		writeJSON(w, http.StatusBadRequest, resp(1001, "未配置 doc.doc_util_url，无法清空缓存", "", "", nil))
+		return
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	target, err := url.Parse(baseURL + "/cache/clear")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, resp(1001, "doc.doc_util_url 配置非法: "+baseURL, "", "", nil))
+		return
+	}
+
+	// doc-util 使用自签名 HTTPS 证书，禁用证书校验（与 Agent 侧 curl -k 一致）。
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+
+	req, err := http.NewRequest(http.MethodDelete, target.String(), nil)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, resp(1001, "构造请求失败: "+err.Error(), "", "", nil))
+		return
+	}
+	req.Header.Set("Accept", "application/json")
+
+	upstreamResp, err := client.Do(req)
+	if err != nil {
+		slog.Warn("doc_util_cache_clear_error", "base_url", baseURL, "err", err.Error())
+		writeJSON(w, http.StatusBadGateway, resp(1001, "请求 doc-util 失败: "+err.Error(), "", "", nil))
+		return
+	}
+	defer upstreamResp.Body.Close()
+	body, _ := io.ReadAll(upstreamResp.Body)
+
+	if upstreamResp.StatusCode == http.StatusOK {
+		slog.Info("doc_util_cache_cleared", "base_url", baseURL, "status", upstreamResp.StatusCode)
+		writeJSON(w, http.StatusOK, resp(0, "缓存已清空", "", "", map[string]interface{}{"upstream": mustParseJSON(string(body))}))
+		return
+	}
+	slog.Warn("doc_util_cache_clear_failed", "base_url", baseURL, "status", upstreamResp.StatusCode, "body", string(body))
+	writeJSON(w, http.StatusBadGateway, resp(1001, "doc-util 返回错误: "+strconv.Itoa(upstreamResp.StatusCode), "", "", nil))
+}
+
 // ── 接口管理 ──
 
 func (h *AdminHandler) HandleListInterfaces(w http.ResponseWriter, r *http.Request) {
 	promptFiles, _ := engine.ScanPromptsDir(h.cfg.Sys.DataDir)
-	// 同步到 DB
 	dbIfaces, _ := h.store.ListInterfaces()
-	_ = dbIfaces
+	updatedByPath := make(map[string]string, len(dbIfaces))
+	for _, iface := range dbIfaces {
+		updatedByPath[iface.Path] = iface.UpdatedAt
+	}
 
 	var out []map[string]interface{}
 	for _, pf := range promptFiles {
+		updated := updatedByPath[pf.Path]
 		out = append(out, map[string]interface{}{
-			"path":     pf.Path,
-			"name":     pf.Name,
-			"filename": pf.Filename,
+			"path":       pf.Path,
+			"name":       pf.Name,
+			"filename":   pf.Filename,
+			"updated_at": updated,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 0, "data": out})
@@ -273,11 +328,18 @@ func (h *AdminHandler) HandleAdminTasks(w http.ResponseWriter, r *http.Request) 
 	offset := (page - 1) * pageSize
 
 	taskID := r.URL.Query().Get("taskid")
-	linkID := r.URL.Query().Get("linkid")
-	tasks, total, err := h.store.ListTasksPaged(taskID, linkID, offset, pageSize)
+	if taskID == "" {
+		taskID = r.URL.Query().Get("task_id")
+	}
+	tasks, total, err := h.store.ListTasksPaged(taskID, "", offset, pageSize)
 	if err != nil {
 		writeJSON(w, 500, resp(5000, err.Error(), "", "", nil))
 		return
+	}
+
+	displayField := h.store.GetConfig("sys.display_field")
+	if displayField == "" {
+		displayField = h.cfg.Sys.DisplayField
 	}
 
 	type taskView struct {
@@ -289,6 +351,7 @@ func (h *AdminHandler) HandleAdminTasks(w http.ResponseWriter, r *http.Request) 
 		Path          string `json:"path"`
 		Status        string `json:"status"`
 		ErrorMsg      string `json:"error_message"`
+		RunnerName    string `json:"runner_name"`
 		CreatedAt     string `json:"created_at"`
 		StartAt       string `json:"start_at"`
 		FinishedAt    string `json:"finished_at"`
@@ -303,15 +366,22 @@ func (h *AdminHandler) HandleAdminTasks(w http.ResponseWriter, r *http.Request) 
 				sessionStatus = "closed"
 			}
 		}
+		runnerName := "本机"
+		if t.RunnerID != "" {
+			if r, _ := h.store.GetRunner(t.RunnerID); r != nil {
+				runnerName = r.Name
+			}
+		}
 		views = append(views, taskView{
 			TaskID:        t.TaskID,
 			LinkID:        t.LinkID,
 			SessionID:     t.SessionID,
 			SessionStatus: sessionStatus,
-			Title:         extractTitle(t.RequestBody),
+			Title:         t.Title,
 			Path:          t.Path,
 			Status:        string(t.Status),
 			ErrorMsg:      t.ErrorMessage,
+			RunnerName:    runnerName,
 			CreatedAt:     t.CreatedAt,
 			StartAt:       t.StartAt,
 			FinishedAt:    t.FinishedAt,
@@ -319,6 +389,7 @@ func (h *AdminHandler) HandleAdminTasks(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{
 		"items": views, "total": total, "page": page, "page_size": pageSize,
+		"display_field": displayField,
 	}))
 }
 
@@ -693,9 +764,44 @@ func (h *AdminHandler) HandleAudit(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * pageSize
 
 	taskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
-	linkID := strings.TrimSpace(r.URL.Query().Get("linkid"))
+	titleQ := strings.TrimSpace(r.URL.Query().Get("title"))
+	sessionKeyQ := strings.TrimSpace(r.URL.Query().Get("session_key"))
 
-	tasks, total, err := h.store.ListTasksPaged(taskID, linkID, offset, pageSize)
+	displayField := h.store.GetConfig("sys.display_field")
+	if displayField == "" {
+		displayField = h.cfg.Sys.DisplayField
+	}
+	sessionKeyField := h.store.GetConfig("sys.session_key")
+	if sessionKeyField == "" {
+		sessionKeyField = h.cfg.Sys.SessionKey
+	}
+
+	var tasks []store.TaskLog
+	var total int
+	var err error
+
+	switch {
+	case taskID != "":
+		// task_id 全局唯一，精确查询
+		if t, e := h.store.GetLightByTaskID(taskID); e == nil && t != nil {
+			tasks = []store.TaskLog{*t}
+			total = 1
+		}
+	case titleQ != "":
+		if displayField == "" {
+			writeJSON(w, 400, resp(1002, "未配置任务展示字段，无法按标题查询", "", "", nil))
+			return
+		}
+		tasks, total, err = h.store.ListTasksPagedByTitle(titleQ, offset, pageSize)
+	case sessionKeyQ != "":
+		if sessionKeyField == "" {
+			writeJSON(w, 400, resp(1002, "未配置会话分组字段，无法按会话分组查询", "", "", nil))
+			return
+		}
+		tasks, total, err = h.store.ListTasksPagedBySessionKey(sessionKeyQ, offset, pageSize)
+	default:
+		tasks, total, err = h.store.ListTasksPaged("", "", offset, pageSize)
+	}
 	if err != nil {
 		writeJSON(w, 500, resp(5000, err.Error(), "", "", nil))
 		return
@@ -703,31 +809,30 @@ func (h *AdminHandler) HandleAudit(w http.ResponseWriter, r *http.Request) {
 
 	type auditView struct {
 		TaskID     string `json:"task_id"`
-		LinkID     string `json:"linkid"`
 		SessionID  string `json:"session_id"`
 		Title      string `json:"title"`
+		SessionKey string `json:"session_key"`
 		Path       string `json:"path"`
 		Status     string `json:"status"`
 		CreatedAt  string `json:"created_at"`
-		StartAt    string `json:"start_at"`
 		FinishedAt string `json:"finished_at"`
 	}
 	views := make([]auditView, 0, len(tasks))
 	for _, t := range tasks {
 		views = append(views, auditView{
 			TaskID:     t.TaskID,
-			LinkID:     t.LinkID,
 			SessionID:  t.SessionID,
-			Title:      extractTitle(t.RequestBody),
+			Title:      t.Title,
+			SessionKey: t.SessionKey,
 			Path:       t.Path,
 			Status:     string(t.Status),
 			CreatedAt:  t.CreatedAt,
-			StartAt:    t.StartAt,
 			FinishedAt: t.FinishedAt,
 		})
 	}
 	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{
 		"items": views, "total": total, "page": page, "page_size": pageSize,
+		"display_field": displayField, "session_key_field": sessionKeyField,
 	}))
 }
 
@@ -832,17 +937,34 @@ func (h *AdminHandler) HandleSysConfig(w http.ResponseWriter, r *http.Request) {
 	if displayField == "" {
 		displayField = h.cfg.Sys.DisplayField
 	}
-	// token 已哈希存储，不再回传哈希值，仅告知是否已配置
 	hasToken := h.store.GetConfig("api_auth_token") != ""
 	authEnabled := h.store.GetConfig("api_auth_enabled") == "1"
+	authToken := decryptAPIToken(h.store)
 	writeJSON(w, 200, map[string]interface{}{"code": 0, "data": map[string]interface{}{
 		"sys": map[string]interface{}{"name": name, "session_key": sessionKey, "display_field": displayField},
 		"api": map[string]interface{}{
 			"auth_enabled": authEnabled,
-			"auth_token":   "", // 不回传 token/哈希
+			"auth_token":   authToken, // 明文回显（仅管理员）
 			"has_token":    hasToken,
 		},
 	}})
+}
+
+// decryptAPIToken 解密 api_auth_token_enc 存储的 AES-GCM 密文，返回明文；失败返回空串。
+func decryptAPIToken(s *store.Store) string {
+	raw := s.GetConfig("api_auth_token_enc")
+	if raw == "" {
+		return ""
+	}
+	var enc struct {
+		Enc string `json:"enc"`
+		Iv  string `json:"iv"`
+		Tag string `json:"tag"`
+	}
+	if err := json.Unmarshal([]byte(raw), &enc); err != nil {
+		return ""
+	}
+	return store.DecryptPlain(enc.Enc, enc.Iv, enc.Tag)
 }
 
 func (h *AdminHandler) HandleSysConfigSave(w http.ResponseWriter, r *http.Request) {
@@ -875,9 +997,14 @@ func (h *AdminHandler) HandleSysConfigSave(w http.ResponseWriter, r *http.Reques
 		_ = h.store.DelConfig("sys.display_field")
 	}
 	if strings.TrimSpace(body.API.AuthToken) != "" {
-		// 仅存 SHA-256 哈希，不落明文
-		hash := hashApiToken(strings.TrimSpace(body.API.AuthToken))
+		token := strings.TrimSpace(body.API.AuthToken)
+		// 校验用：仅存 SHA-256 哈希，不落明文
+		hash := hashApiToken(token)
 		_ = h.store.SetConfig("api_auth_token", hash, "对外 API 认证 Token（SHA-256 哈希）")
+		// 回显用：AES-GCM 加密副本（密钥在 data/secrets.key）
+		enc, iv, tag := store.EncryptPlain(token)
+		encJSON, _ := json.Marshal(map[string]string{"enc": enc, "iv": iv, "tag": tag})
+		_ = h.store.SetConfig("api_auth_token_enc", string(encJSON), "对外 API 认证 Token（AES-GCM 密文，用于回显）")
 	}
 	// 保存 api_auth_enabled 开关状态
 	_ = h.store.SetConfig("api_auth_enabled", boolToStr(body.API.AuthEnabled), "对外 API 认证开关")
@@ -2139,9 +2266,30 @@ func (h *AdminHandler) HandleSessionFileContent(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// 大小限制：超过 512KB 拒绝预览，提示下载
-	if info.Size() > 512*1024 {
+	// 大小限制：超过 2MB 拒绝预览，提示下载
+	if info.Size() > 2*1024*1024 {
 		writeJSON(w, 413, resp(1001, "文件过大，请使用下载", "", "", nil))
+		return
+	}
+
+	base := filepath.Base(fullPath)
+	kind := previewKindForName(base)
+	if kind == "" {
+		writeJSON(w, 415, resp(1001, "该文件类型不支持预览", "", "", nil))
+		return
+	}
+
+	if kind == "image" {
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			writeJSON(w, 415, resp(1001, "无法读取文件", "", "", nil))
+			return
+		}
+		mime := imageMime(strings.TrimPrefix(strings.ToLower(filepath.Ext(base)), "."))
+		dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+		writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{
+			"path": relPath, "size": info.Size(), "kind": kind, "mime": mime, "content": dataURL,
+		}))
 		return
 	}
 
@@ -2151,7 +2299,7 @@ func (h *AdminHandler) HandleSessionFileContent(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{
-		"path": relPath, "size": info.Size(), "content": string(data),
+		"path": relPath, "size": info.Size(), "kind": kind, "content": string(data),
 	}))
 }
 
@@ -2217,6 +2365,44 @@ func isTextFile(data []byte) bool {
 		return true
 	}
 	return !bytes.Contains(data, []byte{0})
+}
+
+// previewKindForName 判断文件可预览类型（image/text/空=不可预览）。
+func previewKindForName(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext == "" {
+		return ""
+	}
+	ext = strings.TrimPrefix(ext, ".")
+	switch ext {
+	case "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico":
+		return "image"
+	case "md", "txt", "json", "yml", "yaml", "log", "csv", "tsv",
+		"html", "htm", "xml", "js", "ts", "jsx", "tsx", "css", "scss", "less",
+		"sh", "bat", "py", "java", "c", "cpp", "h", "go", "rs", "sql",
+		"toml", "ini", "env", "conf", "properties":
+		return "text"
+	}
+	return ""
+}
+
+// imageMime 图片扩展名 → MIME。
+func imageMime(ext string) string {
+	switch strings.ToLower(ext) {
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "bmp":
+		return "image/bmp"
+	case "ico":
+		return "image/x-icon"
+	}
+	return "application/octet-stream"
 }
 
 // HandleSessionChat 会话续聊（debug 用）：复用原 session 上下文发送消息 SSE 流

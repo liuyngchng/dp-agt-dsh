@@ -85,6 +85,7 @@ build_deploy_config_pkg() {
     build/compose.runner.yml \
     build/fetch-dsh-runtime.sh \
     build/README.md \
+    build/DEPLOY.md \
     data/cfg.yml.template \
     data/cfg.csv.template \
     web

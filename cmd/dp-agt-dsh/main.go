@@ -334,6 +334,13 @@ func main() {
 			http.NotFound(w, r)
 		}
 	})
+	adminMux.HandleFunc("/admin/cache/doc-util-cache", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "DELETE" {
+			ah.HandleDocUtilCacheClear(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
 
 	// 数据管理（仅管理员）
 	adminMux.HandleFunc("/admin/data-tables", func(w http.ResponseWriter, r *http.Request) {

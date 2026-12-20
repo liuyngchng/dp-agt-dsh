@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -339,17 +340,39 @@ func (s *Server) handleSessionFileContent(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusNotFound, map[string]interface{}{"error": "文件不存在"})
 		return
 	}
-	if info.Size() > 512*1024 {
+	if info.Size() > 2*1024*1024 {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]interface{}{"error": "文件过大，请使用下载"})
 		return
 	}
+
+	base := filepath.Base(fullPath)
+	kind := previewKindForName(base)
+	if kind == "" {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]interface{}{"error": "该文件类型不支持预览"})
+		return
+	}
+
+	if kind == "image" {
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]interface{}{"error": "无法读取文件"})
+			return
+		}
+		mime := imageMime(strings.TrimPrefix(strings.ToLower(filepath.Ext(base)), "."))
+		dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"code": 0, "data": map[string]interface{}{
+			"path": relPath, "size": info.Size(), "kind": kind, "mime": mime, "content": dataURL,
+		}})
+		return
+	}
+
 	data, err := os.ReadFile(fullPath)
 	if err != nil || !isTextFile(data) {
 		writeJSON(w, http.StatusUnsupportedMediaType, map[string]interface{}{"error": "无法读取为文本文件"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"code": 0, "data": map[string]interface{}{
-		"path": relPath, "size": info.Size(), "content": string(data),
+		"path": relPath, "size": info.Size(), "kind": kind, "content": string(data),
 	}})
 }
 
@@ -416,6 +439,44 @@ func isTextFile(data []byte) bool {
 		}
 	}
 	return true
+}
+
+// previewKindForName 判断文件可预览类型（image/text/空=不可预览）。
+func previewKindForName(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if ext == "" {
+		return ""
+	}
+	ext = strings.TrimPrefix(ext, ".")
+	switch ext {
+	case "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico":
+		return "image"
+	case "md", "txt", "json", "yml", "yaml", "log", "csv", "tsv",
+		"html", "htm", "xml", "js", "ts", "jsx", "tsx", "css", "scss", "less",
+		"sh", "bat", "py", "java", "c", "cpp", "h", "go", "rs", "sql",
+		"toml", "ini", "env", "conf", "properties":
+		return "text"
+	}
+	return ""
+}
+
+// imageMime 图片扩展名 → MIME。
+func imageMime(ext string) string {
+	switch strings.ToLower(ext) {
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "bmp":
+		return "image/bmp"
+	case "ico":
+		return "image/x-icon"
+	}
+	return "application/octet-stream"
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {

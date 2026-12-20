@@ -525,6 +525,37 @@ func (s *Store) ListTasksPaged(taskID, linkID string, offset, limit int) ([]Task
 	return tasks, total, err
 }
 
+// ListTasksPagedByTitle 按 title 精确查询（title 为入队时提取的 display_field 快照）。
+func (s *Store) ListTasksPagedByTitle(title string, offset, limit int) ([]TaskLog, int, error) {
+	var total int
+	s.db.QueryRow("SELECT COUNT(*) FROM task_logs WHERE title = ?", title).Scan(&total)
+	rows, err := s.db.Query("SELECT "+taskLogCols+" FROM task_logs WHERE title = ? ORDER BY created_ts DESC LIMIT ? OFFSET ?", title, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	tasks, err := scanTasks(rows)
+	return tasks, total, err
+}
+
+// ListTasksPagedBySessionKey 按 session_key 精确查询（入队时提取的快照）。
+func (s *Store) ListTasksPagedBySessionKey(sessionKey string, offset, limit int) ([]TaskLog, int, error) {
+	var total int
+	s.db.QueryRow("SELECT COUNT(*) FROM task_logs WHERE session_key = ?", sessionKey).Scan(&total)
+	rows, err := s.db.Query("SELECT "+taskLogCols+" FROM task_logs WHERE session_key = ? ORDER BY created_ts DESC LIMIT ? OFFSET ?", sessionKey, limit, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	tasks, err := scanTasks(rows)
+	return tasks, total, err
+}
+
+// GetLightByTaskID 按 task_id 精确查询（limit 1）。
+func (s *Store) GetLightByTaskID(taskID string) (*TaskLog, error) {
+	return s.GetTaskLog(taskID)
+}
+
 // ListLatestTasks 返回最新 N 条任务（SDK Trace tab 默认列表用）。
 func (s *Store) ListLatestTasks(limit int) ([]TaskLog, error) {
 	if limit <= 0 {
@@ -1046,6 +1077,16 @@ func encryptValue(plain string) (enc, iv, tag string) {
 	}
 	ciphertext := aesgcm.Seal(nil, nonce, []byte(plain), nil)
 	return base64.StdEncoding.EncodeToString(ciphertext), base64.StdEncoding.EncodeToString(nonce), ""
+}
+
+// EncryptPlain 加密一段明文（供 gateway 存储 api_auth_token 加密副本用）。
+func EncryptPlain(plain string) (enc, iv, tag string) {
+	return encryptValue(plain)
+}
+
+// DecryptPlain 解密一段密文（失败返回空串）。
+func DecryptPlain(enc, iv, tag string) string {
+	return decryptValue(enc, iv, tag)
 }
 
 func decryptValue(enc, iv, tag string) string {

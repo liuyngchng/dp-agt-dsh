@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/static/lib/flatpickr/flatpickr.min.css">
     <link rel="stylesheet" href="/static/lib/flatpickr/flatpickr.confirmDate.css">
     <link rel="stylesheet" href="/static/css/admin.css">
+    <link rel="stylesheet" href="/static/lib/highlight/github.min.css">
     <title id="pageTitle">AI 数字员工</title>
 </head>
 <body>
@@ -22,32 +23,32 @@
         <nav class="cfg-sidebar" id="cfgSidebar"></nav>
 
         <div class="cfg-content">
-            <!-- ========== 访问路径管理 ========== -->
+            <!-- ========== 访问路径 ========== -->
+            <div class="cfg-section" id="section-paths">
+                <h2><i class="fas fa-list"></i> 访问路径</h2>
+                <div class="table-scroll">
+                    <table class="result-table">
+                        <thead><tr><th class="col-seq">序号</th><th class="col-func">功能</th><th>访问路径</th><th>更新时间</th><th class="col-action">预览</th></tr></thead>
+                        <tbody id="ifacesTbody"><tr><td colspan="5" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- ========== 模板管理 ========== -->
             <div class="cfg-section" id="section-interfaces">
                 <h2><i class="fas fa-brain"></i> 模板管理</h2>
                 <p>提示词统一存放在 <code>prompts/</code> 目录，通过文件包上传 / 下载离线编辑。配置项（接口地址、密钥等）通过 CSV 单向上传，加密存储。</p>
 
                 <!-- 横向子 tab -->
                 <div class="sub-tabs" style="display:flex;gap:8px;margin:20px 0 24px;border-bottom:2px solid #eef1f6;">
-                    <button type="button" class="sub-tab active" data-subtab="paths" onclick="switchInterfaceTab('paths')"><i class="fas fa-list"></i> 访问路径列表</button>
-                    <button type="button" class="sub-tab" data-subtab="templates" onclick="switchInterfaceTab('templates')"><i class="fas fa-file-code"></i> 提示词模板</button>
+                    <button type="button" class="sub-tab active" data-subtab="templates" onclick="switchInterfaceTab('templates')"><i class="fas fa-file-code"></i> 提示词预览</button>
                     <button type="button" class="sub-tab" data-subtab="placeholder-preview" onclick="switchInterfaceTab('placeholder-preview')"><i class="fas fa-key"></i> 系统变量预览</button>
                     <button type="button" class="sub-tab" data-subtab="manage" onclick="switchInterfaceTab('manage')"><i class="fas fa-file-archive"></i> 提示词配置</button>
                     <button type="button" class="sub-tab" data-subtab="placeholders" onclick="switchInterfaceTab('placeholders')"><i class="fas fa-file-csv"></i> 系统变量配置</button>
                 </div>
 
-                <!-- Tab 1：访问路径列表 -->
-                <div class="sub-panel active" id="sub-paths">
-                    <div class="table-scroll">
-                        <table class="result-table">
-                            <thead><tr><th class="col-seq">序号</th><th>功能</th><th>访问路径</th><th>更新时间</th></tr></thead>
-                            <tbody id="ifacesTbody"><tr><td colspan="4" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
-                        </table>
-                    </div>
-                </div>
-
-                <!-- Tab 2：提示词模板 -->
-                <div class="sub-panel" id="sub-templates">
+                <!-- Tab 1：提示词预览 -->
+                <div class="sub-panel active" id="sub-templates">
                     <div id="previewWrap" style="display:none;">
                         <div id="previewFiles" class="prompt-file-list"></div>
                     </div>
@@ -57,12 +58,21 @@
                 <div id="promptPreviewModal" class="modal-overlay" onclick="if(event.target===this)closePromptPreview()">
                     <div class="modal-lg" style="display:flex;flex-direction:column;">
                         <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                            <span id="promptPreviewTitle"><i class="fas fa-file-code"></i></span>
-                            <button type="button" class="cfg-btn cfg-btn-sm" id="promptPreviewEditBtn" onclick="openPromptEdit()" style="display:none;margin-left:8px;"><i class="fas fa-pen"></i> 编辑</button>
-                            <button type="button" class="cfg-btn cfg-btn-sm" id="promptPreviewHistoryBtn" onclick="openPromptHistory()" style="display:none;margin-left:8px;"><i class="fas fa-history"></i> 历史</button>
-                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closePromptPreview()" style="margin-left:auto;">关闭</button>
+                            <span id="promptPreviewTitle" style="margin-right:auto;"><i class="fas fa-file-code"></i></span>
+                            <button type="button" id="promptPreviewHistoryBtn" class="cfg-btn cfg-btn-reset" onclick="openPromptHistory()"><i class="fas fa-history"></i> 历史</button>
+                            <button type="button" id="promptPreviewModeBtn" class="cfg-btn cfg-btn-reset" onclick="togglePromptView()"><i class="fas fa-edit"></i> 编辑</button>
+                            <button type="button" id="promptPreviewSaveBtn" class="cfg-btn cfg-btn-save" onclick="savePromptEdit()" style="display:none;"><i class="fas fa-check"></i> 保存</button>
+                            <button type="button" id="promptPreviewCloseBtn" class="cfg-btn cfg-btn-reset" onclick="closePromptPreview()"><i class="fas fa-times"></i> 关闭</button>
                         </h3>
-                        <pre id="promptPreviewContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;"></pre>
+                        <textarea id="promptPreviewEditor" spellcheck="false" wrap="soft" style="flex:1;min-height:0;margin-top:16px;padding:14px;background:#1e1e1e;color:#f8f8f2;border:1px solid #444;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;line-height:1.5;resize:none;white-space:pre-wrap;overflow-wrap:break-word;overflow-y:auto;overflow-x:hidden;display:none;"></textarea>
+                        <div id="promptPreviewEditBar" style="display:none;flex-shrink:0;margin-top:12px;align-items:center;gap:8px;">
+                            <span style="color:#888;font-size:0.78rem;">保存即写回磁盘，下一个新任务生效；多人同时修改会做冲突检测。</span>
+                        </div>
+                        <pre id="promptPreviewContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;display:none;"></pre>
+                        <div id="promptPreviewMdLayout" style="flex:1;min-height:0;margin-top:16px;display:flex;gap:0;">
+                            <aside id="promptPreviewToc" class="md-toc"></aside>
+                            <div id="promptPreviewRender" class="md-render md-body"></div>
+                        </div>
                         <div id="promptPreviewVars" style="flex-shrink:0;margin-top:16px;padding:14px;background:#f5f7fa;border-radius:8px;display:none;">
                             <div style="font-weight:600;color:#2c3e50;margin-bottom:10px;font-size:0.88rem;"><i class="fas fa-cubes"></i> 变量清单</div>
                             <div id="promptPreviewVarsList" style="display:flex;flex-wrap:wrap;gap:8px;"></div>
@@ -70,36 +80,15 @@
                     </div>
                 </div>
 
-                <!-- 提示词在线编辑弹窗 -->
-                <div id="promptEditModal" class="modal-overlay" onclick="if(event.target===this)closePromptEdit()">
-                    <div class="modal-lg" style="display:flex;flex-direction:column;">
-                        <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><i class="fas fa-pen"></i> 编辑提示词 <span id="promptEditTitle" style="font-weight:normal;font-size:0.85rem;color:#888;"></span></h3>
-                        <div id="promptEditConflict" style="display:none;margin-top:12px;padding:12px 14px;background:#fff3e0;border:1px solid #ffcc80;border-radius:8px;color:#e65100;font-size:0.85rem;"></div>
-                        <textarea id="promptEditContent" spellcheck="false" style="flex:1;min-height:0;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border:1px solid #555;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre;overflow:auto;resize:none;"></textarea>
-                        <div class="modal-actions" style="margin-top:16px;">
-                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closePromptEdit()">取消</button>
-                            <button type="button" class="cfg-btn cfg-btn-save" onclick="savePromptEdit(false)"><i class="fas fa-check"></i> 保存</button>
-                        </div>
-                    </div>
-                </div>
-
                 <!-- 提示词历史版本弹窗 -->
                 <div id="promptHistoryModal" class="modal-overlay" onclick="if(event.target===this)closePromptHistory()">
-                    <div class="modal-lg" style="display:flex;flex-direction:column;max-height:90vh;">
-                        <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><i class="fas fa-history"></i> 历史版本 <span id="promptHistoryTitle" style="font-weight:normal;font-size:0.85rem;color:#888;"></span>
-                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closePromptHistory()" style="margin-left:auto;">关闭</button>
+                    <div class="modal-lg" style="display:flex;flex-direction:column;">
+                        <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                            <span><i class="fas fa-history"></i> 提示词历史版本</span>
+                            <span id="promptHistoryTitle" style="margin-left:8px;color:#888;font-size:0.85rem;"></span>
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closePromptHistory()" style="margin-left:auto;"><i class="fas fa-times"></i> 关闭</button>
                         </h3>
-                        <div style="display:flex;gap:10px;margin-top:16px;border-bottom:2px solid #eef1f6;flex-shrink:0;">
-                            <button type="button" class="sub-tab active" data-histtab="versions" onclick="switchPromptHistoryTab('versions')"><i class="fas fa-code-branch"></i> 版本列表</button>
-                            <button type="button" class="sub-tab" data-histtab="batches" onclick="switchPromptHistoryTab('batches')"><i class="fas fa-box-archive"></i> 上传批次</button>
-                        </div>
-                        <div id="promptHistoryVersions" class="prompt-history-panel" style="flex:1;min-height:0;overflow:auto;margin-top:12px;"></div>
-                        <div id="promptHistoryBatches" class="prompt-history-panel" style="flex:1;min-height:0;overflow:auto;margin-top:12px;display:none;">
-                            <table class="result-table">
-                                <thead><tr><th>时间</th><th>文件数</th><th>标签</th><th class="col-action">操作</th></tr></thead>
-                                <tbody id="promptBatchesTbody"><tr><td colspan="4" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
-                            </table>
-                        </div>
+                        <div id="promptHistoryContent" style="margin-top:16px;flex:1;min-height:0;overflow:auto;"></div>
                     </div>
                 </div>
 
@@ -126,6 +115,24 @@
                         <button class="cfg-btn cfg-btn-save" onclick="uploadTar()"><i class="fas fa-upload"></i> 上传</button>
                     </div>
                     <div id="tarResult" style="margin-top:12px;"></div>
+
+                    <div style="margin-top:24px;border-top:1px solid #eef1f6;padding-top:16px;">
+                        <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px;">
+                            <h4 style="margin:0;font-size:0.9rem;color:#2c3e50;"><i class="fas fa-history"></i> 上传批次历史（整批回滚）</h4>
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="loadPromptBatches()" style="margin-left:auto;"><i class="fas fa-rotate"></i> 刷新</button>
+                        </div>
+                        <div id="promptBatchesWrap" style="overflow-x:auto;">
+                            <table class="cfg-table">
+                                <thead><tr>
+                                    <th style="width:180px;">上传时间</th>
+                                    <th>文件数</th>
+                                    <th>标签</th>
+                                    <th style="width:120px;">操作</th>
+                                </tr></thead>
+                                <tbody id="promptBatchesTbody"><tr><td colspan="4" style="text-align:center;color:#999;padding:16px;">加载中...</td></tr></tbody>
+                            </table>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Tab 5：系统变量配置（单条添加 + CSV 批量导入） -->
@@ -221,10 +228,15 @@
                 <div id="memoryModal" class="modal-overlay">
                     <div class="modal-lg" style="display:flex;flex-direction:column;">
                         <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                            <span id="memoryModalTitle"><i class="fas fa-file-alt"></i> 记忆文件</span>
-                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closeMemoryModal()" style="margin-left:auto;">关闭</button>
+                            <span id="memoryModalTitle" style="margin-right:auto;"><i class="fas fa-file-alt"></i> 记忆文件</span>
+                            <button type="button" id="memoryModeBtn" class="cfg-btn cfg-btn-reset"><i class="fas fa-code"></i> 源码</button>
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closeMemoryModal()"><i class="fas fa-times"></i> 关闭</button>
                         </h3>
-                        <pre id="memoryContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;"></pre>
+                        <pre id="memoryContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;display:none;"></pre>
+                        <div id="memoryMdLayout" style="flex:1;min-height:0;margin-top:16px;display:flex;gap:0;">
+                            <aside id="memoryToc" class="md-toc"></aside>
+                            <div id="memoryRender" class="md-render md-body"></div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -265,10 +277,21 @@
             <!-- ========== 任务监控 ========== -->
             <div class="cfg-section" id="section-tasks">
                 <h2><i class="fas fa-list-alt"></i> 任务监控</h2>
-                <div class="table-scroll">
-<table class="result-table">
-                    <thead><tr><th class="col-seq">序号</th><th class="col-title">标题</th><th>访问路径</th><th>LinkID</th><th>状态</th><th class="col-date">创建时间</th><th class="col-date">开始时间</th><th class="col-date">完成时间</th><th class="col-action">操作</th></tr></thead>
-                    <tbody id="tasksTbody"><tr><td colspan="9" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
+                <div style="display:flex;gap:12px;margin-bottom:20px;flex-wrap:wrap;align-items:flex-end;">
+                    <div class="form-g" style="margin-bottom:0;flex:1;min-width:220px;max-width:610px;display:flex;align-items:center;gap:8px;">
+                        <input type="text" id="tasksTaskId" placeholder="输入 Task ID" style="flex:1;">
+                    </div>
+                    <button id="tasksQueryBtn" class="cfg-btn cfg-btn-save" onclick="loadTasks(1)" style="flex-shrink:0;">
+                        <i class="fas fa-search"></i> 查询
+                    </button>
+                    <button id="tasksResetBtn" class="cfg-btn cfg-btn-reset" onclick="resetTaskFilter()" style="flex-shrink:0;">
+                        <i class="fas fa-redo"></i> 重置
+                    </button>
+                </div>
+                <div class="table-scroll" id="tasksTableWrap">
+<table class="result-table" id="tasksTable">
+                    <thead id="tasksThead"><tr><th class="col-seq">序号</th><th class="col-title">标题</th><th>访问路径</th><th>状态</th><th class="col-date">开始时间</th><th class="col-date">完成时间</th><th class="col-action">跟踪</th></tr></thead>
+                    <tbody id="tasksTbody"><tr><td colspan="7" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                 </table>
 </div>
                 <div id="tasksPager" class="pager" style="margin-top:16px;display:flex;align-items:center;justify-content:center;gap:12px;"></div>
@@ -322,28 +345,31 @@
                 <!-- ========== 任务审查 ========== -->
                 <div class="cfg-section" id="section-audit">
                     <h2><i class="fas fa-search"></i> 任务审查</h2>
-                    
+
                     <div style="display:flex;gap:12px;margin-bottom:20px;flex-wrap:wrap;align-items:flex-end;">
-                        <div class="form-g" style="margin-bottom:0;flex:1;min-width:220px;">
-                            <label>Task ID</label>
-                            <input type="text" id="auditTaskId" placeholder="输入 Task ID" style="width:100%;">
+                        <div class="form-g" style="margin-bottom:0;flex:1;min-width:220px;max-width:610px;display:flex;align-items:center;gap:8px;">
+                            <input type="text" id="auditTaskId" placeholder="输入 Task ID" style="flex:1;">
                         </div>
-                        <div class="form-g" style="margin-bottom:0;flex:1;min-width:220px;">
-                            <label>Link ID</label>
-                            <input type="text" id="auditLinkId" placeholder="输入 Link ID" style="width:100%;">
+                        <div class="form-g" id="auditTitleG" style="margin-bottom:0;flex:1;min-width:220px;max-width:610px;display:none;">
+                            <label>标题</label>
+                            <input type="text" id="auditTitle" placeholder="输入标题（精确匹配）" style="width:100%;">
                         </div>
-                        <button class="cfg-btn cfg-btn-save" onclick="loadAudit(1)" style="flex-shrink:0;">
+                        <div class="form-g" id="auditSessionKeyG" style="margin-bottom:0;flex:1;min-width:220px;max-width:610px;display:none;">
+                            <label>会话分组</label>
+                            <input type="text" id="auditSessionKey" placeholder="输入会话分组值（精确匹配）" style="width:100%;">
+                        </div>
+                        <button id="auditQueryBtn" class="cfg-btn cfg-btn-save" onclick="loadAudit(1)" style="flex-shrink:0;">
                             <i class="fas fa-search"></i> 查询
                         </button>
-                        <button class="cfg-btn cfg-btn-reset" onclick="loadAudit(0)" style="flex-shrink:0;">
-                            <i class="fas fa-redo"></i> 最近 10 条
+                        <button id="auditResetBtn" class="cfg-btn cfg-btn-reset" onclick="loadAudit(0)" style="flex-shrink:0;">
+                            <i class="fas fa-redo"></i> 重置
                         </button>
                     </div>
 
-                    <div class="table-scroll">
-<table class="result-table">
-                        <thead><tr><th class="col-seq">序号</th><th class="col-title">标题</th><th>访问路径</th><th>LinkID</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">时间线</th></tr></thead>
-                        <tbody id="auditTbody"><tr><td colspan="9" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
+                    <div class="table-scroll" id="auditTableWrap">
+<table class="result-table" id="auditTable">
+                        <thead id="auditThead"><tr><th class="col-seq">序号</th><th class="col-title">标题</th><th>访问路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">时间线</th></tr></thead>
+                        <tbody id="auditTbody"><tr><td colspan="7" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                     </table>
 </div>
                     <div id="auditPager" class="pager" style="margin-top:16px;display:flex;align-items:center;justify-content:center;gap:12px;"></div>
@@ -352,19 +378,21 @@
                 <!-- ========== 会话管理 ========== -->
                 <div class="cfg-section" id="section-sessions">
                     <h2><i class="fas fa-comments"></i> 会话管理</h2>
-                    <div style="display:flex;gap:12px;margin-bottom:20px;align-items:center;flex-wrap:wrap;">
-                        <button type="button" class="cfg-btn cfg-btn-save" onclick="newChat()"><i class="fas fa-plus"></i> 新建聊天</button>
-                        <button type="button" class="cfg-btn cfg-btn-reset" onclick="loadSessions(1)"><i class="fas fa-sync-alt"></i> 刷新</button>
-                        <div class="form-g" style="margin:0;flex:1;min-width:220px;max-width:360px;">
-                            <input type="text" id="sessionsTaskId" placeholder="按 Task ID 过滤（留空显示全部）" style="width:100%;">
+                    <div style="display:flex;gap:12px;margin-bottom:20px;flex-wrap:wrap;align-items:flex-end;">
+                        <div class="form-g" style="margin-bottom:0;flex:1;min-width:220px;max-width:610px;display:flex;align-items:center;gap:8px;">
+                            <input type="text" id="sessionsTaskId" placeholder="输入 Task ID" style="flex:1;">
                         </div>
-                        <button class="cfg-btn cfg-btn-save" onclick="loadSessions(1)" style="flex-shrink:0;"><i class="fas fa-search"></i> 查询</button>
-                        <button class="cfg-btn cfg-btn-reset" onclick="resetSessionFilter()" style="flex-shrink:0;">重置</button>
-                        <span style="color:#888;font-size:0.85rem;">删除会话会同时清理该分组的 SDK 工作目录（含上下文快照）</span>
+                        <button id="sessionsQueryBtn" class="cfg-btn cfg-btn-save" onclick="loadSessions(1)" style="flex-shrink:0;">
+                            <i class="fas fa-search"></i> 查询
+                        </button>
+                        <button id="sessionsResetBtn" class="cfg-btn cfg-btn-reset" onclick="resetSessionFilter()" style="flex-shrink:0;">
+                            <i class="fas fa-redo"></i> 重置
+                        </button>
+                        <button type="button" class="cfg-btn cfg-btn-save" onclick="newChat()" style="flex-shrink:0;"><i class="fas fa-plus"></i> 新建</button>
                     </div>
-                    <div class="table-scroll">
+                    <div class="table-scroll" id="sessionsTableWrap">
                         <table class="result-table">
-                            <thead><tr><th class="col-seq">序号</th><th>会话分组（session_key）</th><th>状态</th><th class="col-date">创建时间</th><th class="col-date">更新时间</th><th class="col-action">操作</th></tr></thead>
+                            <thead><tr><th class="col-seq">序号</th><th>Session ID</th><th>状态</th><th class="col-date">创建时间</th><th class="col-date">更新时间</th><th class="col-action">操作</th></tr></thead>
                             <tbody id="sessionsTbody"><tr><td colspan="6" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                         </table>
                     </div>
@@ -388,9 +416,16 @@
                     <div class="modal-lg" style="display:flex;flex-direction:column;">
                         <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
                             <span id="sessionFilePreviewTitle"><i class="fas fa-file-alt"></i> 文件预览</span>
-                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closeSessionFilePreview()" style="margin-left:auto;">关闭</button>
+                            <button type="button" id="sessionFilePreviewModeBtn" class="cfg-btn cfg-btn-reset" style="margin-left:auto;"><i class="fas fa-code"></i> 源码</button>
+                            <button type="button" id="sessionFilePreviewCloseBtn" class="cfg-btn cfg-btn-reset" onclick="closeSessionFilePreview()"><i class="fas fa-times"></i> 关闭</button>
                         </h3>
-                        <pre id="sessionFilePreviewContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;"></pre>
+                        <pre id="sessionFilePreviewContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;display:none;"></pre>
+                        <div id="sessionFilePreviewMdLayout" style="flex:1;min-height:0;margin-top:16px;display:none;">
+                            <aside id="sessionFilePreviewToc" class="md-toc"></aside>
+                            <div id="sessionFilePreviewRender" class="md-render md-body"></div>
+                        </div>
+                        <div id="sessionFilePreviewImage" style="flex:1;min-height:0;overflow:auto;margin-top:16px;text-align:center;display:none;"></div>
+                        <div id="sessionFilePreviewLoading" style="flex:1;min-height:0;margin-top:16px;text-align:center;color:#999;padding:24px;display:none;">加载中...</div>
                     </div>
                 </div>
 
@@ -511,12 +546,22 @@
                     <!-- Tab 4：缓存管理 -->
                     <div class="sub-panel" id="sub-sys-cache">
                         <p style="color:#888;font-size:0.85rem;margin:0 0 20px;">
-                            管理提示词内存缓存。刷新操作用于磁盘与内存缓存不一致时的兜底，通常无需常规维护。
+                            管理外部依赖服务缓存与提示词内存缓存。清空操作会使其在下次请求时重新处理，通常无需常规维护。
                         </p>
-                        <div class="cfg-col">
-                            <h4 class="cfg-col-title"><i class="fas fa-file-code"></i> 提示词</h4>
-                            <button class="cfg-btn" onclick="refreshPromptCache()"><i class="fas fa-sync-alt"></i> 刷新</button>
-                            <p style="font-size:0.82rem;color:#888;margin:12px 0 0;">重新扫描 <code>prompts/</code> 目录并刷新内存缓存与访问路径列表。</p>
+
+                        <div class="cfg-two-col">
+                            <!-- 文本提取 -->
+                            <div class="cfg-col">
+                                <h4 class="cfg-col-title"><i class="fas fa-file-lines"></i> 文本提取</h4>
+                                <button class="cfg-btn cfg-btn-warn" onclick="clearDocUtilCache()"><i class="fas fa-broom"></i> 清空</button>
+                                <p style="font-size:0.82rem;color:#888;margin:12px 0 0;">清空 doc-util 文档解析服务的持久化缓存（基于上传文件内容哈希，接口地址取自 <code>doc.doc_util_url</code>）。</p>
+                            </div>
+                            <!-- 提示词 -->
+                            <div class="cfg-col">
+                                <h4 class="cfg-col-title"><i class="fas fa-file-code"></i> 提示词</h4>
+                                <button class="cfg-btn" onclick="refreshPromptCache()"><i class="fas fa-sync-alt"></i> 刷新</button>
+                                <p style="font-size:0.82rem;color:#888;margin:12px 0 0;">重新扫描 <code>prompts/</code> 目录并刷新内存缓存与访问路径列表，用于异常情况下磁盘与缓存不一致时的兜底。</p>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -543,9 +588,10 @@
                             <label>用户名</label>
                             <input type="text" id="newUserName" placeholder="用户名" style="max-width:200px;">
                         </div>
-                        <div class="form-g" style="margin-bottom:0;flex:1;min-width:140px;">
+                        <div class="form-g" style="margin-bottom:0;flex:1;min-width:140px;position:relative;">
                             <label>密码</label>
                             <input type="password" id="newUserPwd" placeholder="密码" style="max-width:200px;">
+                            <div class="pwd-hint" style="position:absolute;top:100%;left:0;margin-top:4px;white-space:nowrap;">至少 15 位，同时包含字母和数字</div>
                         </div>
                         <div class="form-g" style="margin-bottom:0;">
                             <label>角色</label>
@@ -588,6 +634,9 @@
 <script src="/static/lib/flatpickr/flatpickr.min.js"></script>
 <script src="/static/lib/flatpickr/flatpickr.zh.js"></script>
 <script src="/static/lib/flatpickr/flatpickr.confirmDate.js"></script>
+<script src="/static/lib/marked/marked.min.js"></script>
+<script src="/static/lib/dompurify/purify.min.js"></script>
+<script src="/static/lib/highlight/highlight.min.js"></script>
 <script src="/static/js/admin.js"></script>
 </body>
 </html>

@@ -1,4 +1,5 @@
 const API = '/admin';
+let _isAdmin = false;
 
 // ============================================================
 // 全局 fetch 包装：统一处理 401 未登录 → 跳转登录页
@@ -47,6 +48,7 @@ async function initNav() {
     try {
         const res = await fetch(API + '/nav');
         const json = await res.json();
+        _isAdmin = (json.data?.role === 1);
         const tabs = json.data?.tabs || [];
         const defaultTab = json.data?.default_tab || 'audit';
 
@@ -67,7 +69,8 @@ async function initNav() {
                 document.querySelectorAll('.cfg-section').forEach(s => s.classList.remove('active'));
                 const section = document.getElementById('section-' + tab.dataset.tab);
                 if (section) section.classList.add('active');
-                if (tab.dataset.tab === 'interfaces') { switchInterfaceTab('paths'); loadConfigKeys(); loadPreview(); }
+                if (tab.dataset.tab === 'interfaces') { switchInterfaceTab('templates'); loadConfigKeys(); loadPreview(); }
+                else if (tab.dataset.tab === 'paths') loadInterfaces();
                 else if (tab.dataset.tab === 'memory') { switchMemoryTab('list'); }
                 else if (tab.dataset.tab === 'simulate') loadSimulateTab();
                 else if (tab.dataset.tab === 'tasks') loadTasks();
@@ -129,15 +132,40 @@ function ifacePathTip(path) {
     return name ? (name + '（' + p + '）') : p;
 }
 
-// ==== Interfaces ====
+// 从标题中提取 [1] / [3.2] 这类序号标签，返回分段数字数组；无标签返回 null（排最后）
+function ifaceOrderKey(name) {
+    const m = (name || '').match(/\[(\d+(?:\.\d+)*)\]/);
+    if (!m) return null;
+    return m[1].split('.').map(Number);
+}
+
+// 自然排序比较：逐段按数值比，[2] < [3.1] < [3.2] < [10]；无标签排最后
+function ifaceOrderCompare(a, b) {
+    const ka = ifaceOrderKey(a.name);
+    const kb = ifaceOrderKey(b.name);
+    if (ka === null && kb === null) return a.name.localeCompare(b.name, 'zh-CN');
+    if (ka === null) return 1;
+    if (kb === null) return -1;
+    const len = Math.max(ka.length, kb.length);
+    for (let i = 0; i < len; i++) {
+        const av = ka[i] ?? 0;
+        const bv = kb[i] ?? 0;
+        if (av !== bv) return av - bv;
+    }
+    return a.name.localeCompare(b.name, 'zh-CN');
+}
+
+// ==== Interfaces（访问路径页）====
 async function loadInterfaces() {
     const res = await fetch(API + '/interfaces');
     const json = await res.json();
     const list = Array.isArray(json.data) ? json.data : [];
     _setIfaceNameMap(list);
+    list.sort(ifaceOrderCompare);
     const tbody = document.getElementById('ifacesTbody');
+    if (!tbody) return;
     if (list.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#999;padding:24px;">暂无访问路径</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#999;padding:24px;">暂无访问路径</td></tr>';
         return;
     }
     tbody.innerHTML = list.map((i, idx) => {
@@ -146,11 +174,40 @@ async function loadInterfaces() {
         const ts = fmtTs(i.updated_at);
         return `<tr>
             <td class="col-seq">${idx + 1}</td>
-            <td>${name}</td>
+            <td class="col-func"><span title="${name}" style="display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;">${name}</span></td>
             <td>${path}</td>
             <td>${ts}</td>
+            <td class="col-action">
+                <button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="previewInterfaceByPath('${escJs(i.path)}')" title="预览"><i class="fas fa-eye"></i></button>
+            </td>
         </tr>`;
     }).join('');
+}
+
+async function refreshIfaceView() {
+    await refreshIfaceNameMap();
+    const section = document.getElementById('section-paths');
+    if (section && section.classList.contains('active')) {
+        await loadInterfaces();
+    }
+}
+
+// 按访问路径打开预览（先加载预览数据，再按 path 找到对应项）
+async function previewInterfaceByPath(path) {
+    try {
+        const res = await fetch(API + '/prompt-preview');
+        const json = await res.json();
+        const files = json.data?.previews || [];
+        window._promptPreviews = files;
+        const idx = files.findIndex(f => (f.file || '').replace(/\.md$/, '') === path);
+        if (idx >= 0) {
+            openPromptPreview(idx);
+        } else {
+            toast('未找到该路径的预览', 'error');
+        }
+    } catch (err) {
+        toast('加载预览失败: ' + err.message, 'error');
+    }
 }
 
 // 模板管理：横向子 tab 切换
@@ -161,8 +218,7 @@ function switchInterfaceTab(name) {
     document.querySelectorAll('#section-interfaces .sub-panel').forEach(p => {
         p.classList.toggle('active', p.id === 'sub-' + name);
     });
-    if (name === 'paths') loadInterfaces();
-    else if (name === 'templates') loadPreview();
+    if (name === 'templates') loadPreview();
     else if (name === 'placeholder-preview') loadConfigKeys();
 }
 
@@ -471,40 +527,44 @@ function toggleFileDir(uid) {
     }
 }
 
-// 打开提示词模板预览弹窗
+// 打开提示词预览弹窗
 function openPromptPreview(idx) {
     const previews = window._promptPreviews || [];
     const p = previews[idx];
     if (!p) return;
-    window._promptPreviewFile = p.file || '';
-    document.getElementById('promptPreviewTitle').innerHTML = '<i class="fas fa-file-code"></i> ' + escHtml(p.file);
-    document.getElementById('promptPreviewContent').textContent = p.raw || '';
+    showPromptPreview(p.file, p.raw || '', p.variables || []);
+}
 
-    // 编辑 / 历史按钮：仅可编辑的访问路径 .md 文件显示
-    const editable = isEditablePromptFile(p.file);
-    document.getElementById('promptPreviewEditBtn').style.display = editable ? 'inline-block' : 'none';
-    document.getElementById('promptPreviewHistoryBtn').style.display = editable ? 'inline-block' : 'none';
+let _promptEditState = { file: '', baseHash: '', original: '', viewMode: 'render', editing: false, hasVars: false, readonly: false };
+let _promptMdState = { raw: '', items: [] };
 
-    // 渲染变量清单
-    const varsWrap = document.getElementById('promptPreviewVars');
+function showPromptPreview(file, raw, variables, readonly) {
+    _promptEditState.file = file || '';
+    _promptEditState.baseHash = '';
+    _promptEditState.original = '';
+    _promptEditState.viewMode = 'render';
+    _promptEditState.editing = false;
+    _promptEditState.hasVars = !!(variables && variables.length);
+    _promptEditState.readonly = !!readonly;
+
+    document.getElementById('promptPreviewTitle').innerHTML = '<i class="fas fa-file-code"></i> ' + escHtml(file);
+
+    _promptMdState.raw = raw || '';
+    _promptMdState.items = [];
+    renderPromptLayout();
+    document.getElementById('promptPreviewContent').textContent = raw || '';
+    document.getElementById('promptPreviewEditor').value = '';
+
     const varsList = document.getElementById('promptPreviewVarsList');
-    if (p.variables && p.variables.length > 0) {
-        varsWrap.style.display = 'block';
-        varsList.innerHTML = p.variables.map(function (v) {
-            var typeConfig = {
-                'request': { color: '#1565c0', bg: '#e3f2fd', icon: 'fa-arrow-right-to-bracket' },
-                'section': { color: '#6a1b9a', bg: '#f3e5f5', icon: 'fa-puzzle-piece' },
-                'task':    { color: '#2e7d32', bg: '#e8f5e9', icon: 'fa-hashtag' },
-                'config':  { color: '#e65100', bg: '#fff3e0', icon: 'fa-gear' },
-                'env':     { color: '#00838f', bg: '#e0f7fa', icon: 'fa-terminal' }
-            }[v.type] || { color: '#555', bg: '#f0f0f0', icon: 'fa-circle' };
-            return '<span title="' + escHtml(v.hint) + '" style="display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:6px;font-size:0.78rem;font-family:\'SF Mono\',\'Consolas\',monospace;background:' + typeConfig.bg + ';color:' + typeConfig.color + ';cursor:default;white-space:nowrap;"><i class="fas ' + typeConfig.icon + '" style="font-size:0.7rem;"></i>' + escHtml(v.label) + '</span>';
+    if (variables && variables.length > 0) {
+        varsList.innerHTML = variables.map(function (v, i) {
+            return '<span title="' + escHtml(v.hint) + '" style="display:inline-block;padding:2px 6px;font-size:0.78rem;color:#2c3e50;">(' + (i + 1) + ') ' + escHtml(v.label) + '</span>';
         }).join('');
     } else {
-        varsWrap.style.display = 'none';
         varsList.innerHTML = '';
     }
 
+    _applyPromptView();
     document.getElementById('promptPreviewModal').classList.add('show');
 }
 
@@ -512,9 +572,157 @@ function closePromptPreview() {
     document.getElementById('promptPreviewModal').classList.remove('show');
 }
 
-// ============================================================
-// 提示词在线编辑 + 历史版本回溯
-// ============================================================
+function renderPromptLayout() {
+    const bodyEl = document.getElementById('promptPreviewRender');
+    const tocEl = document.getElementById('promptPreviewToc');
+    if (!bodyEl) return;
+    renderMarkdownLayout({
+        raw: _promptMdState.raw,
+        bodyEl: bodyEl,
+        tocEl: tocEl,
+        onReady: function (res) { _promptMdState.items = res.items; }
+    });
+}
+
+function _applyPromptView() {
+    const render = document.getElementById('promptPreviewRender');
+    const layout = document.getElementById('promptPreviewMdLayout');
+    const content = document.getElementById('promptPreviewContent');
+    const editor = document.getElementById('promptPreviewEditor');
+    const editBar = document.getElementById('promptPreviewEditBar');
+    const saveBtn = document.getElementById('promptPreviewSaveBtn');
+    const closeBtn = document.getElementById('promptPreviewCloseBtn');
+    const vars = document.getElementById('promptPreviewVars');
+    const btn = document.getElementById('promptPreviewModeBtn');
+    const historyBtn = document.getElementById('promptPreviewHistoryBtn');
+
+    const isRender = _promptEditState.viewMode === 'render';
+    const editing = !isRender && _promptEditState.editing;
+
+    render.style.display = isRender ? 'block' : 'none';
+    layout.style.display = isRender ? 'flex' : 'none';
+    content.style.display = (!isRender && !editing) ? 'block' : 'none';
+    editor.style.display = (!isRender && editing) ? 'block' : 'none';
+    editBar.style.display = (!isRender && editing) ? 'flex' : 'none';
+    if (saveBtn) saveBtn.style.display = (!isRender && editing) ? 'inline-block' : 'none';
+    if (vars) vars.style.display = (isRender && _promptEditState.hasVars) ? 'block' : 'none';
+
+    if (historyBtn) {
+        const showHistory = _isAdmin && isEditablePromptFile(_promptEditState.file) && isRender;
+        historyBtn.style.display = showHistory ? 'inline-block' : 'none';
+    }
+
+    if (closeBtn) closeBtn.innerHTML = (!isRender && editing) ? '取消' : '<i class="fas fa-times"></i> 关闭';
+
+    if (btn) {
+        const showSwitch = !_promptEditState.readonly && isRender;
+        btn.style.display = showSwitch ? 'inline-block' : 'none';
+        if (showSwitch) {
+            btn.innerHTML = (_isAdmin && isEditablePromptFile(_promptEditState.file))
+                ? '<i class="fas fa-edit"></i> 编辑'
+                : '<i class="fas fa-code"></i> 源码';
+        }
+    }
+}
+
+function togglePromptView() {
+    if (_promptEditState.viewMode === 'render') {
+        if (_isAdmin && isEditablePromptFile(_promptEditState.file)) {
+            enterPromptEdit();
+        } else {
+            _promptEditState.viewMode = 'source';
+            _promptEditState.editing = false;
+            _applyPromptView();
+        }
+    } else {
+        if (_promptEditState.editing) {
+            const editor = document.getElementById('promptPreviewEditor');
+            if (editor.value !== _promptEditState.original) {
+                if (!confirm('有未保存的改动，切换回预览将丢失修改，确定继续？')) return;
+            }
+        }
+        _promptEditState.viewMode = 'render';
+        _promptEditState.editing = false;
+        _applyPromptView();
+    }
+}
+
+async function enterPromptEdit() {
+    const file = _promptEditState.file;
+    if (!file) return toast('未定位到文件', 'error');
+    try {
+        const res = await fetch(API + '/prompt-file?file=' + encodeURIComponent(file));
+        const json = await res.json();
+        if (json.code !== 0) { toast(json.message || '读取失败', 'error'); return; }
+        _promptEditState.baseHash = json.data.hash || '';
+        _promptEditState.original = json.data.content || '';
+        document.getElementById('promptPreviewEditor').value = json.data.content || '';
+        _promptEditState.viewMode = 'source';
+        _promptEditState.editing = true;
+        _applyPromptView();
+        document.getElementById('promptPreviewEditor').focus();
+    } catch (err) { toast('读取失败: ' + err.message, 'error'); }
+}
+
+async function savePromptEdit(force) {
+    const file = _promptEditState.file;
+    const content = document.getElementById('promptPreviewEditor').value;
+    if (!file) return toast('未定位到文件', 'error');
+    try {
+        const res = await fetch(API + '/prompt-file', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ file, content, base_hash: _promptEditState.baseHash, force: !!force }),
+        });
+        const json = await res.json();
+        if (res.status === 409) {
+            const serverContent = (json.data && json.data.content) || '';
+            const serverHash = (json.data && json.data.hash) || '';
+            showPromptConflict(file, serverContent, serverHash);
+            return;
+        }
+        if (json.code !== 0) { toast(json.message || '保存失败', 'error'); return; }
+        toast('保存成功，下一个新任务生效');
+        _promptEditState.baseHash = (json.data && json.data.hash) || '';
+        _promptEditState.original = content;
+        _promptMdState.raw = content;
+        renderPromptLayout();
+        document.getElementById('promptPreviewContent').textContent = content;
+        _promptEditState.viewMode = 'render';
+        _promptEditState.editing = false;
+        _applyPromptView();
+        await loadPreview();
+        await refreshIfaceView();
+    } catch (err) { toast('保存失败: ' + err.message, 'error'); }
+}
+
+function showPromptConflict(file, serverContent, serverHash) {
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-overlay show';
+    wrap.innerHTML =
+        '<div class="modal-lg" style="display:flex;flex-direction:column;">'
+        + '<h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><i class="fas fa-triangle-exclamation" style="color:#e65100;"></i> 检测到冲突</h3>'
+        + '<p style="margin:12px 0 0;color:#555;font-size:0.85rem;">文件 <code>' + escHtml(file) + '</code> 已被他人或上传包修改。你的改动尚未保存。</p>'
+        + '<div style="margin-top:16px;flex:1;min-height:0;overflow:auto;">'
+        + '<div style="font-weight:600;margin-bottom:6px;color:#2c3e50;">服务端最新内容：</div>'
+        + '<pre style="margin:0 0 16px;padding:12px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.8rem;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;">' + escHtml(serverContent) + '</pre>'
+        + '<div style="font-weight:600;margin-bottom:6px;color:#2c3e50;">你的本地改动：</div>'
+        + '<pre style="margin:0;padding:12px;background:#1e1e1e;color:#f8f8f2;border-radius:8px;font-size:0.8rem;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;">' + escHtml(document.getElementById('promptPreviewEditor').value) + '</pre>'
+        + '</div>'
+        + '<div class="modal-actions">'
+        + '<button type="button" class="cfg-btn cfg-btn-reset" onclick="this.closest(\'.modal-overlay\').remove()"><i class="fas fa-times"></i> 取消</button>'
+        + '<button type="button" class="cfg-btn cfg-btn-save" onclick="forceOverwritePrompt(\'' + escJs(serverHash) + '\', this)"><i class="fas fa-triangle-exclamation"></i> 强制覆盖</button>'
+        + '</div>'
+        + '</div>';
+    document.body.appendChild(wrap);
+    wrap.addEventListener('click', function(e) { if (e.target === wrap) wrap.remove(); });
+}
+
+function forceOverwritePrompt(serverHash, btn) {
+    btn.closest('.modal-overlay').remove();
+    _promptEditState.baseHash = serverHash;
+    savePromptEdit(true);
+}
 
 // 是否允许在线编辑该文件：仅访问路径下的 .md，排除 claude-md.md、sections/、_ 前缀
 function isEditablePromptFile(file) {
@@ -527,69 +735,27 @@ function isEditablePromptFile(file) {
     return true;
 }
 
-let _promptEditState = { file: '', baseHash: '' };
-
-async function openPromptEdit() {
-    const file = window._promptPreviewFile;
-    if (!file) return toast('未定位到文件', 'error');
+async function refreshOpenPromptPreview(file) {
+    const modal = document.getElementById('promptPreviewModal');
+    if (!modal || !modal.classList.contains('show')) return;
+    if (!file || _promptEditState.file !== file) return;
     try {
         const res = await fetch(API + '/prompt-file?file=' + encodeURIComponent(file));
         const json = await res.json();
-        if (json.code !== 0) { toast(json.message || '读取失败', 'error'); return; }
-        _promptEditState.file = file;
-        _promptEditState.baseHash = json.data.hash || '';
-        document.getElementById('promptEditTitle').textContent = file;
-        document.getElementById('promptEditContent').value = json.data.content || '';
-        document.getElementById('promptEditConflict').style.display = 'none';
-        document.getElementById('promptEditModal').classList.add('show');
-        document.getElementById('promptEditContent').focus();
-    } catch (err) { toast('读取失败: ' + err.message, 'error'); }
-}
-
-function closePromptEdit() {
-    document.getElementById('promptEditModal').classList.remove('show');
-}
-
-async function savePromptEdit(force) {
-    const file = _promptEditState.file;
-    const content = document.getElementById('promptEditContent').value;
-    if (!file) return toast('未定位到文件', 'error');
-    try {
-        const res = await fetch(API + '/prompt-file', {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ file, content, base_hash: _promptEditState.baseHash, force: !!force }),
-        });
-        const json = await res.json();
-        if (res.status === 409) {
-            const serverHash = (json.data && json.data.hash) || '';
-            _promptEditState.baseHash = serverHash;
-            document.getElementById('promptEditConflict').innerHTML =
-                '<strong>⚠ 文件已被他人或上传包修改，你的改动尚未保存。</strong> 可点击「强制覆盖」以当前编辑内容覆盖，或先取消再手动合并。';
-            document.getElementById('promptEditConflict').style.display = 'block';
-            // 替换保存按钮为强制覆盖
-            toast('检测到冲突，请确认是否强制覆盖', 'error');
-            return;
-        }
-        if (json.code !== 0) { toast(json.message || '保存失败', 'error'); return; }
-        toast('保存成功，下一个新任务生效');
-        _promptEditState.baseHash = (json.data && json.data.hash) || '';
-        closePromptEdit();
-        // 刷新预览列表 + 当前预览
-        await loadPreview();
-        const previews = window._promptPreviews || [];
-        const idx = previews.findIndex(p => p.file === file);
-        if (idx >= 0) openPromptPreview(idx);
-    } catch (err) { toast('保存失败: ' + err.message, 'error'); }
+        if (json.code !== 0 || !json.data) return;
+        _promptMdState.raw = json.data.content || '';
+        renderPromptLayout();
+        document.getElementById('promptPreviewContent').textContent = json.data.content || '';
+        document.getElementById('promptPreviewEditor').value = '';
+    } catch (_) { /* 刷新失败不阻塞 */ }
 }
 
 function openPromptHistory() {
-    const file = window._promptPreviewFile;
+    const file = _promptEditState.file;
     if (!file) return toast('未定位到文件', 'error');
     document.getElementById('promptHistoryTitle').textContent = file;
-    document.getElementById('promptHistoryVersions').innerHTML = '<div style="color:#999;text-align:center;padding:32px;">加载中...</div>';
+    document.getElementById('promptHistoryContent').innerHTML = '<div style="color:#999;text-align:center;padding:32px;">加载中...</div>';
     document.getElementById('promptHistoryModal').classList.add('show');
-    switchPromptHistoryTab('versions');
     loadPromptHistoryContent(file);
 }
 
@@ -597,15 +763,8 @@ function closePromptHistory() {
     document.getElementById('promptHistoryModal').classList.remove('show');
 }
 
-function switchPromptHistoryTab(tab) {
-    document.querySelectorAll('[data-histtab]').forEach(b => b.classList.toggle('active', b.dataset.histtab === tab));
-    document.getElementById('promptHistoryVersions').style.display = tab === 'versions' ? 'block' : 'none';
-    document.getElementById('promptHistoryBatches').style.display = tab === 'batches' ? 'block' : 'none';
-    if (tab === 'batches') loadPromptBatches();
-}
-
 async function loadPromptHistoryContent(file) {
-    const el = document.getElementById('promptHistoryVersions');
+    const el = document.getElementById('promptHistoryContent');
     try {
         const res = await fetch(API + '/prompt-version?file=' + encodeURIComponent(file));
         const json = await res.json();
@@ -643,20 +802,15 @@ async function viewPromptVersion(id) {
         if (json.code !== 0) { toast(json.message || '读取失败', 'error'); return; }
         const v = json.data && json.data.version;
         if (!v) return toast('版本不存在', 'error');
-        // 在预览弹窗展示该版本内容（只读）
-        document.getElementById('promptPreviewTitle').innerHTML = '<i class="fas fa-file-code"></i> ' + escHtml(v.file || '');
-        document.getElementById('promptPreviewContent').textContent = v.content || '';
-        document.getElementById('promptPreviewEditBtn').style.display = 'none';
-        document.getElementById('promptPreviewHistoryBtn').style.display = 'none';
-        document.getElementById('promptPreviewVars').style.display = 'none';
+        // 复用现有预览弹窗展示该版本内容（只读）
+        showPromptPreview(_promptEditState.file, v.content || '', [], true);
         closePromptHistory();
-        document.getElementById('promptPreviewModal').classList.add('show');
         toast('正在查看版本 v' + v.version + '（只读）');
     } catch (err) { toast('读取失败: ' + err.message, 'error'); }
 }
 
 async function rollbackPromptVersion(id) {
-    const file = window._promptPreviewFile;
+    const file = _promptEditState.file;
     if (!file) return;
     if (!confirm('确定回滚「' + file + '」到此版本？当前内容会被覆盖，回滚会作为新版本记录。')) return;
     try {
@@ -670,9 +824,8 @@ async function rollbackPromptVersion(id) {
         toast('回滚成功，下一个新任务生效');
         closePromptHistory();
         await loadPreview();
-        const previews = window._promptPreviews || [];
-        const idx = previews.findIndex(p => p.file === file);
-        if (idx >= 0) openPromptPreview(idx);
+        await refreshOpenPromptPreview(file);
+        await refreshIfaceView();
     } catch (err) { toast('回滚失败: ' + err.message, 'error'); }
 }
 
@@ -714,9 +867,7 @@ async function rollbackPromptBatch(batchId) {
         toast('批次回滚成功，下一个新任务生效');
         await loadPromptBatches();
         await loadPreview();
-        const previews = window._promptPreviews || [];
-        const idx = previews.findIndex(p => p.file === window._promptPreviewFile);
-        if (idx >= 0) openPromptPreview(idx);
+        await refreshIfaceView();
     } catch (err) { toast('回滚失败: ' + err.message, 'error'); }
 }
 
@@ -799,7 +950,7 @@ async function previewMemory(filename) {
         const json = await res.json();
         if (json.code !== 0) return toast(json.message || '读取失败', 'error');
         document.getElementById('memoryModalTitle').innerHTML = '<i class="fas fa-file-alt"></i> ' + escHtml(filename);
-        document.getElementById('memoryContent').textContent = json.data.content || '';
+        bindMdMode({ contentId: 'memoryContent', renderId: 'memoryRender', tocId: 'memoryToc', btnId: 'memoryModeBtn', raw: json.data.content || '' });
         document.getElementById('memoryModal').classList.add('show');
     } catch (err) { toast('读取失败: ' + err.message, 'error'); }
 }
@@ -822,23 +973,44 @@ async function deleteMemoryFile(filename) {
 const TASKS_PAGE_SIZE = 10;
 let _tasksPage = 1;
 let _tasksTotal = 0;
+let _tasksDisplayField = '';
 
 async function loadTasks(page = 1) {
     _tasksPage = page;
-    const res = await fetch(API + '/tasks?page=' + page + '&page_size=' + TASKS_PAGE_SIZE);
+    const taskId = (document.getElementById('tasksTaskId')?.value || '').trim();
+    let url = API + '/tasks?page=' + page + '&page_size=' + TASKS_PAGE_SIZE;
+    if (taskId) url += '&task_id=' + encodeURIComponent(taskId);
+    const res = await fetch(url);
     const json = await res.json();
     const data = json.data || {};
     const list = Array.isArray(data.items) ? data.items : [];
     _tasksTotal = data.total || 0;
+    _tasksDisplayField = data.display_field || '';
     renderTasksPage(list);
+}
+
+function resetTaskFilter() {
+    const input = document.getElementById('tasksTaskId');
+    if (input) input.value = '';
+    loadTasks(1);
+}
+
+function renderTasksHeader() {
+    const thead = document.getElementById('tasksThead');
+    const showTitle = !!_tasksDisplayField;
+    const titleTh = showTitle ? '<th class="col-title">标题</th>' : '';
+    thead.innerHTML = '<tr><th class="col-seq">序号</th>' + titleTh + '<th>访问路径</th><th>状态</th><th class="col-date">开始时间</th><th class="col-date">完成时间</th><th class="col-action">跟踪</th></tr>';
+    return showTitle;
 }
 
 function renderTasksPage(list) {
     const total = _tasksTotal;
     const totalPages = Math.max(1, Math.ceil(total / TASKS_PAGE_SIZE));
     const tbody = document.getElementById('tasksTbody');
+    const showTitle = renderTasksHeader();
+    const colCount = showTitle ? 7 : 6;
     if (total === 0) {
-        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:#999;padding:24px;">暂无任务</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="' + colCount + '" style="text-align:center;color:#999;padding:24px;">暂无任务</td></tr>';
         document.getElementById('tasksPager').innerHTML = '';
         return;
     }
@@ -849,33 +1021,34 @@ function renderTasksPage(list) {
         const taskId = escHtml(t.task_id);
         const title = t.title || '-';
         const titleDisplay = title.length > 20 ? escHtml(title.substring(0, 20)) + '...' : escHtml(title);
-        // 会话记录按钮（主行）：仅 session 仍 active 时可点；已关闭/无 session 时置灰。
         const hasSession = !!t.session_id;
         const sessionOpen = hasSession && t.session_status === 'active';
         const viewBtn = sessionOpen
             ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="viewSession('${escHtml(t.session_id)}', '${taskId}', '${escHtml(t.status || '')}')" title="会话记录"><i class="fas fa-comments"></i></button>`
             : `<button class="cfg-btn-sm cfg-btn-icon" disabled title="${hasSession ? '会话已关闭' : '无会话记录'}"><i class="fas fa-comments"></i></button>`;
-        // 停止按钮：仅排队中/处理中可用（移到展开详情行）
-        const canStop = t.status === 'pending' || t.status === 'processing';
+        const canStop = _isAdmin && (t.status === 'pending' || t.status === 'processing');
         const stopBtn = canStop
             ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-danger" onclick="event.stopPropagation();stopTask('${taskId}', '${escHtml(t.status || '')}')" title="停止任务" style="margin-left:4px;"><i class="fas fa-stop"></i></button>`
             : '';
+        const titleCell = showTitle
+            ? `<td class="col-title"><span title="${escHtml(title)}" onclick="toggleRowDetail('${rid}')" style="cursor:pointer;color:#4b6cb7;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:4px;">${titleDisplay}</span></td>`
+            : '';
         return `<tr class="main-row">
             <td class="col-seq">${no}</td>
-            <td class="col-title"><span title="${escHtml(title)}" onclick="toggleRowDetail('${rid}')" style="cursor:pointer;color:#4b6cb7;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:4px;">${titleDisplay}</span></td>
+            ${titleCell}
             <td title="${escHtml(ifacePathTip(t.path))}">${escHtml(t.path || '-')}</td>
-            <td><code style="font-size:0.78rem;">${escHtml((t.linkid || '-').substring(0,8))}...</code></td>
             <td>${statusText(t.status)}</td>
-            <td class="col-date">${fmtTs(t.created_at)}</td>
-            <td class="col-date">${fmtTs(t.start_at)}</td>
+            <td class="col-date">${fmtTs(t.started_at)}</td>
             <td class="col-date">${fmtTs(t.finished_at)}</td>
             <td class="col-action">${viewBtn}</td>
         </tr>
         <tr class="row-detail" id="${rid}" style="display:none;">
-            <td colspan="9" style="padding:4px 12px 8px;font-size:0.82rem;color:#555;user-select:text;">
+            <td class="col-seq"></td>
+            <td colspan="${colCount - 1}" style="padding:4px 12px 8px;font-size:0.82rem;color:#555;user-select:text;">
                 <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
                     <span><span class="audit-info-label">Task ID:</span> ${taskId}</span>
-                    <span><span class="audit-info-label">LinkID:</span> ${escHtml(t.linkid || '-')}</span>
+                    <span><span class="audit-info-label">创建时间:</span> ${fmtTs(t.created_at)}</span>
+                    <span><span class="audit-info-label">执行节点:</span> ${escHtml(t.runner_name || '本机')}</span>
                     <span style="margin-left:auto;">${stopBtn}</span>
                 </div>
             </td>
@@ -994,17 +1167,36 @@ document.getElementById('streamModal').addEventListener('click', function(e) { i
 document.getElementById('cfgModal').addEventListener('click', function(e) { if (e.target === this) closeCfgModal(); });
 document.getElementById('traceModal').addEventListener('click', function(e) { if (e.target === this) closeTraceModal(); });
 
-// Close modal on ESC
+// ── 弹窗栈 + ESC 关闭（对齐 dp-agt：按栈顶往下找第一个可见的关闭）──
+const MODAL_STACK = [
+    { id: 'cfgModal', close: closeCfgModal },
+    { id: 'memoryModal', close: closeMemoryModal },
+    { id: 'taskModal', close: closeTaskModal },
+    { id: 'streamModal', close: closeStreamModal },
+    { id: 'chatModal', close: closeChatModal },
+    { id: 'traceModal', close: closeTraceModal },
+    { id: 'auditDetailModal', close: closeAuditDetail },
+    { id: 'sessionFilesModal', close: closeSessionFiles },
+    { id: 'sessionFilePreviewModal', close: closeSessionFilePreview },
+    { id: 'promptPreviewModal', close: closePromptPreview },
+    { id: 'promptHistoryModal', close: closePromptHistory },
+];
+
+function _modalIsShown(id) {
+    const el = document.getElementById(id);
+    return !!(el && el.classList.contains('show'));
+}
+
+function closeTopModal() {
+    for (let i = MODAL_STACK.length - 1; i >= 0; i--) {
+        const m = MODAL_STACK[i];
+        if (_modalIsShown(m.id)) { m.close(); return; }
+    }
+}
+
 document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
-        if (document.getElementById('taskModal').classList.contains('show')) closeTaskModal();
-        if (document.getElementById('streamModal').classList.contains('show')) closeStreamModal();
-        if (document.getElementById('auditDetailModal').classList.contains('show')) closeAuditDetail();
-        if (document.getElementById('chatModal').classList.contains('show')) closeChatModal();
-        if (document.getElementById('memoryModal').classList.contains('show')) closeMemoryModal();
-        if (document.getElementById('promptPreviewModal').classList.contains('show')) closePromptPreview();
-        if (document.getElementById('cfgModal').classList.contains('show')) closeCfgModal();
-        if (document.getElementById('traceModal').classList.contains('show')) closeTraceModal();
+        closeTopModal();
     }
     // 配置弹窗内按回车提交
     if (e.key === 'Enter' && document.getElementById('cfgModal').classList.contains('show')
@@ -1235,10 +1427,13 @@ async function loadSysConfig() {
             const apiEnabled = json.data.api && json.data.api.auth_enabled;
             const hasToken = json.data.api && json.data.api.has_token;
             document.getElementById('apiAuthEnabled').checked = apiEnabled || false;
-            // token 仅存哈希，不回传明文；已配置时显示占位提示，避免误清空
+            // token 回显：有加密副本时回显明文；仅有哈希的旧数据无法回显，显示占位提示
             const tokenInput = document.getElementById('apiAuthToken');
-            tokenInput.value = '';
-            tokenInput.placeholder = hasToken ? '已配置（留空保持不变）' : '设置认证 token';
+            const tokenValue = (json.data.api && json.data.api.auth_token) || '';
+            tokenInput.value = tokenValue;
+            tokenInput.placeholder = hasToken
+                ? (tokenValue ? '' : '已配置（历史数据不可回显，重新设置可覆盖）')
+                : '设置认证 token';
             document.getElementById('apiTokenRow').style.display = apiEnabled ? 'block' : 'none';
         }
     } catch (_) {}
@@ -1427,6 +1622,16 @@ async function refreshPromptCache() {
         if (json.code === 0) toast('提示词缓存已刷新（' + (json.data && json.data.count || 0) + ' 个文件）', 'success');
         else toast(json.message || '刷新失败', 'error');
     } catch (err) { toast('刷新失败: ' + err.message, 'error'); }
+}
+
+async function clearDocUtilCache() {
+    if (!confirm('确认清空 doc-util 文档解析服务的持久化缓存？')) return;
+    try {
+        const res = await fetch(API + '/cache/doc-util-cache', { method: 'DELETE' });
+        const json = await res.json();
+        if (json.code === 0) toast('缓存已清空', 'success');
+        else toast(json.message || '清空失败', 'error');
+    } catch (err) { toast('清空失败: ' + err.message, 'error'); }
 }
 
 // ==== 记忆库同步 / 清空 ====
@@ -1965,17 +2170,21 @@ const AUDIT_PAGE_SIZE = 10;
 let _auditPage = 1;
 let _auditTotal = 0;
 let _auditMode = 0;  // 0=最近, 1=搜索
+let _auditDisplayField = '';
+let _auditSessionKeyField = '';
 
 async function loadAudit(mode, page = 1) {
     _auditMode = mode;
     let url = API + '/audit?page=' + page + '&page_size=' + AUDIT_PAGE_SIZE;
     if (mode === 1) {
         const taskId = document.getElementById('auditTaskId').value.trim();
-        const linkId = document.getElementById('auditLinkId').value.trim();
-        if (!taskId && !linkId) { toast('请输入 Task ID 或 Link ID', 'error'); return; }
+        const titleQ = (document.getElementById('auditTitle')?.value || '').trim();
+        const sessionKeyQ = (document.getElementById('auditSessionKey')?.value || '').trim();
         const params = new URLSearchParams();
         if (taskId) params.set('task_id', taskId);
-        if (linkId) params.set('linkid', linkId);
+        else if (titleQ) params.set('title', titleQ);
+        else if (sessionKeyQ) params.set('session_key', sessionKeyQ);
+        else { toast('请输入 Task ID、标题或会话分组', 'error'); return; }
         params.set('page', page);
         params.set('page_size', AUDIT_PAGE_SIZE);
         url = API + '/audit?' + params.toString();
@@ -1985,19 +2194,41 @@ async function loadAudit(mode, page = 1) {
         _auditPage = page;
         const res = await fetch(url);
         const json = await res.json();
+        if (json.code !== 0) { toast(json.message || '查询失败', 'error'); return; }
         const data = json.data || {};
         const list = Array.isArray(data.items) ? data.items : [];
         _auditTotal = data.total || 0;
+        _auditDisplayField = data.display_field || '';
+        _auditSessionKeyField = data.session_key_field || '';
+        updateAuditSearchInputs();
         renderAuditPage(list);
     } catch (err) { toast('查询失败: ' + err.message, 'error'); }
+}
+
+// 仅当配置了「任务展示字段（标题）/ 会话分组字段」时展示对应查询输入框
+function updateAuditSearchInputs() {
+    const titleG = document.getElementById('auditTitleG');
+    if (titleG) titleG.style.display = 'none'; // 暂隐藏标题检索
+    const skG = document.getElementById('auditSessionKeyG');
+    if (skG) skG.style.display = 'none'; // 暂隐藏会话分组检索
+}
+
+function renderAuditHeader() {
+    const thead = document.getElementById('auditThead');
+    const showTitle = !!_auditDisplayField;
+    const titleTh = showTitle ? '<th class="col-title">标题</th>' : '';
+    thead.innerHTML = '<tr><th class="col-seq">序号</th>' + titleTh + '<th>访问路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">时间线</th></tr>';
+    return showTitle;
 }
 
 function renderAuditPage(list) {
     const total = _auditTotal;
     const totalPages = Math.max(1, Math.ceil(total / AUDIT_PAGE_SIZE));
     const tbody = document.getElementById('auditTbody');
+    const showTitle = renderAuditHeader();
+    const colCount = showTitle ? 6 : 5;
     if (total === 0) {
-        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:#999;padding:24px;">暂无记录</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="' + colCount + '" style="text-align:center;color:#999;padding:24px;">暂无记录</td></tr>';
         document.getElementById('auditPager').innerHTML = '';
         return;
     }
@@ -2008,20 +2239,21 @@ function renderAuditPage(list) {
         const taskId = escHtml(t.task_id);
         const title = t.title || '-';
         const titleDisplay = title.length > 20 ? escHtml(title.substring(0, 20)) + '...' : escHtml(title);
+        const titleCell = showTitle
+            ? `<td class="col-title"><span title="${escHtml(title)}" onclick="toggleRowDetail('${rid}')" style="cursor:pointer;color:#4b6cb7;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:4px;">${titleDisplay}</span></td>`
+            : '';
         return `<tr class="main-row">
             <td class="col-seq">${no}</td>
-            <td class="col-title"><span title="${escHtml(title)}" onclick="toggleRowDetail('${rid}')" style="cursor:pointer;color:#4b6cb7;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:4px;">${titleDisplay}</span></td>
+            ${titleCell}
             <td title="${escHtml(ifacePathTip(t.path))}">${escHtml(t.path || '-')}</td>
-            <td><code style="font-size:0.78rem;">${escHtml((t.linkid || '-').substring(0,8))}...</code></td>
             <td>${statusText(t.status)}</td>
             <td class="col-date">${fmtTs(t.created_at)}</td>
             <td class="col-action"><button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="viewAuditDetail('${taskId}')" title="时间线"><i class="fas fa-history"></i></button></td>
         </tr>
         <tr class="row-detail" id="${rid}" style="display:none;">
-            <td colspan="9" style="padding:4px 12px 8px;font-size:0.82rem;color:#555;user-select:text;">
+            <td class="col-seq"></td>
+            <td colspan="${colCount - 1}" style="padding:4px 12px 8px;font-size:0.82rem;color:#555;user-select:text;">
                 <span class="audit-info-label">Task ID:</span> <code style="font-size:0.82rem;">${taskId}</code>
-                &nbsp;&nbsp;&nbsp;
-                <span class="audit-info-label">Link ID:</span> <code style="font-size:0.82rem;">${escHtml(t.linkid || '-')}</code>
             </td>
         </tr>`;
     }).join('');
@@ -2072,20 +2304,19 @@ async function loadSessions(page = 1) {
     const start = (_sessionsPage - 1) * SESSIONS_PAGE_SIZE;
     tbody.innerHTML = list.map((s, i) => {
         const sid = s.session_id || '';
-        const sessionKey = s.session_key || '-';
         const rowId = 'sess-row-' + i;
         const expandId = 'sess-exp-' + i;
         const isActive = s.status === 'active';
         const chatBtn = isActive
-            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openChat('${escHtml(sid)}', '${escHtml(sessionKey)}')" title="进入会话续聊" style="margin-right:4px;"><i class="fas fa-comment-dots"></i></button>`
+            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openChat('${escHtml(sid)}', '${escHtml(sid)}')" title="进入会话续聊" style="margin-right:4px;"><i class="fas fa-comment-dots"></i></button>`
             : `<button class="cfg-btn-sm cfg-btn-icon" disabled title="会话已关闭，无法续聊" style="margin-right:4px;"><i class="fas fa-comment-dots"></i></button>`;
         const delBtn = isActive
-            ? `<button class="cfg-btn-danger-sm" onclick="event.stopPropagation();deleteSession('${escHtml(sid)}', '${escHtml(sessionKey)}')" title="删除会话"><i class="fas fa-trash-alt"></i></button>`
+            ? `<button class="cfg-btn-danger-sm" onclick="event.stopPropagation();deleteSession('${escHtml(sid)}', '${escHtml(sid)}')" title="删除会话"><i class="fas fa-trash-alt"></i></button>`
             : `<button class="cfg-btn-danger-sm" disabled title="会话已关闭" style="opacity:0.45;cursor:not-allowed;"><i class="fas fa-trash-alt"></i></button>`;
-        const filesBtn = `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(sid)}', '${escHtml(sessionKey)}')" title="浏览工作目录文件" style="margin-right:4px;"><i class="fas fa-folder-open"></i></button>`;
-        return `<tr id="${rowId}" style="cursor:pointer;" onclick="toggleSessionExpand('${rowId}', '${expandId}')">
+        const filesBtn = `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(sid)}', '${escHtml(sid)}')" title="浏览工作目录文件" style="margin-right:4px;"><i class="fas fa-folder-open"></i></button>`;
+        return `<tr>
             <td class="col-seq">${start + i + 1}</td>
-            <td><span style="font-family:monospace;font-size:0.82rem;">${escHtml(sessionKey)}</span></td>
+            <td><span style="font-family:monospace;font-size:0.82rem;">${escHtml(sid)}</span></td>
             <td>${isActive ? '<span class="badge badge-processing">活跃</span>' : '<span class="badge badge-cancelled">关闭</span>'}</td>
             <td class="col-date">${fmtTs(s.created_at)}</td>
             <td class="col-date">${fmtTs(s.updated_at)}</td>
@@ -2093,12 +2324,6 @@ async function loadSessions(page = 1) {
                 ${filesBtn}
                 ${chatBtn}
                 ${delBtn}
-            </td>
-        </tr>
-        <tr id="${expandId}" style="display:none;">
-            <td colspan="6" style="background:#fafbfc;padding:12px 20px;border-top:1px dashed #e0e3e8;">
-                <i class="fas fa-chevron-down" style="color:#999;font-size:0.75rem;"></i>
-                <span class="audit-info-label">Session ID:</span> <code style="font-size:0.82rem;">${escHtml(sid)}</code>
             </td>
         </tr>`;
     }).join('');
@@ -2261,20 +2486,48 @@ function closeSessionFiles() {
 
 async function previewSessionFile(relPath) {
     if (!_sessionFilesSessionId) return;
-    const contentEl = document.getElementById('sessionFilePreviewContent');
     document.getElementById('sessionFilePreviewTitle').innerHTML = '<i class="fas fa-file-alt"></i> ' + escHtml(relPath);
-    contentEl.textContent = '加载中...';
     document.getElementById('sessionFilePreviewModal').classList.add('show');
+    const contentEl = document.getElementById('sessionFilePreviewContent');
+    const renderEl = document.getElementById('sessionFilePreviewRender');
+    const layoutEl = document.getElementById('sessionFilePreviewMdLayout');
+    const imageEl = document.getElementById('sessionFilePreviewImage');
+    const loadingEl = document.getElementById('sessionFilePreviewLoading');
+    const modeBtn = document.getElementById('sessionFilePreviewModeBtn');
+    const closeBtn = document.getElementById('sessionFilePreviewCloseBtn');
+    const modalLg = document.querySelector('#sessionFilePreviewModal .modal-lg');
+    if (modalLg) modalLg.classList.remove('narrow');
+    if (closeBtn) closeBtn.style.marginLeft = '';
+    contentEl.style.display = 'none';
+    if (layoutEl) layoutEl.style.display = 'none';
+    renderEl.style.display = 'none';
+    if (imageEl) imageEl.style.display = 'none';
+    if (modeBtn) modeBtn.style.display = 'none';
+    if (loadingEl) loadingEl.style.display = 'block';
     try {
         const r = await fetch(API + '/sessions/' + encodeURIComponent(_sessionFilesSessionId) + '/file-content?path=' + encodeURIComponent(relPath));
         const j = await r.json();
+        if (loadingEl) loadingEl.style.display = 'none';
         if (j.code === 0) {
-            contentEl.textContent = j.data.content || '';
+            const kind = j.data && j.data.kind;
+            if (kind === 'image') {
+                contentEl.style.display = 'none';
+                if (modeBtn) modeBtn.style.display = 'none';
+                if (modalLg) modalLg.classList.add('narrow');
+                if (closeBtn) closeBtn.style.marginLeft = 'auto';
+                if (imageEl) {
+                    imageEl.innerHTML = '<img src="' + escHtml(j.data.content || '') + '" alt="' + escHtml(relPath) + '" style="max-width:100%;max-height:none;background:repeating-conic-gradient(#f0f0f0 0 25%, #fff 0 50%) 0 0/20px 20px;border-radius:6px;">';
+                    imageEl.style.display = 'block';
+                }
+            } else {
+                if (modeBtn) modeBtn.style.display = '';
+                bindMdMode({ contentId: 'sessionFilePreviewContent', renderId: 'sessionFilePreviewRender', tocId: 'sessionFilePreviewToc', btnId: 'sessionFilePreviewModeBtn', raw: j.data.content || '' });
+            }
         } else {
-            contentEl.textContent = '无法预览: ' + (j.message || '未知错误');
+            bindMdMode({ contentId: 'sessionFilePreviewContent', renderId: 'sessionFilePreviewRender', tocId: 'sessionFilePreviewToc', btnId: 'sessionFilePreviewModeBtn', raw: '无法预览: ' + (j.message || '未知错误') });
         }
     } catch (e) {
-        contentEl.textContent = '预览失败: ' + e.message;
+        bindMdMode({ contentId: 'sessionFilePreviewContent', renderId: 'sessionFilePreviewRender', tocId: 'sessionFilePreviewToc', btnId: 'sessionFilePreviewModeBtn', raw: '预览失败: ' + e.message });
     }
 }
 
@@ -2984,4 +3237,204 @@ function exportAuditMd() {
             toast('已导出');
         })
         .catch(err => toast('导出失败: ' + err.message));
+}
+
+// ============================================================
+// Markdown 渲染 + 目录导航（对齐 dp-agt）
+// ============================================================
+function renderMarkdownSafe(md) {
+    if (!md) return '';
+    if (window.marked && window.marked.parse) {
+        if (window.hljs && window.marked.setOptions) {
+            try {
+                window.marked.setOptions({
+                    highlight: function (code, lang) {
+                        if (lang && window.hljs.getLanguage(lang)) {
+                            try { return window.hljs.highlight(code, { language: lang }).value; } catch (e) {}
+                        }
+                        try { return window.hljs.highlightAuto(code).value; } catch (e) {}
+                        return escHtml(code);
+                    }
+                });
+            } catch (e) {}
+        }
+        const raw = window.marked.parse(String(md));
+        if (window.DOMPurify && window.DOMPurify.sanitize) return window.DOMPurify.sanitize(raw);
+        return raw;
+    }
+    return '<pre>' + escHtml(md) + '</pre>';
+}
+
+function extractMdHeadings(renderEl) {
+    if (!renderEl) return [];
+    const headings = Array.prototype.slice.call(renderEl.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+    if (headings.length === 0) return [];
+    const levels = headings.map(function (h) { return parseInt(h.tagName.charAt(1), 10); });
+    const min = Math.min.apply(null, levels);
+    let skipDocTitle = false;
+    if (headings.length > 1 && levels[0] === min && levels.filter(function (l) { return l === min; }).length === 1) skipDocTitle = true;
+
+    const counters = [0, 0, 0, 0, 0, 0];
+    let base = 0;
+    const result = [];
+    headings.forEach(function (h, i) {
+        const level = levels[i];
+        const isDocTitle = skipDocTitle && level === min && i === 0;
+        let no = '';
+        let depth = 0;
+        if (!isDocTitle) {
+            if (!base) base = level;
+            counters[level - 1] += 1;
+            for (let l = level + 1; l <= 6; l++) counters[l - 1] = 0;
+            const parts = [];
+            for (let l = base; l <= level; l++) parts.push(counters[l - 1]);
+            depth = parts.length - 1;
+            no = parts.join('.') + (depth === 0 ? '.' : '');
+        }
+        const text = h.textContent.trim();
+        let id = 'md-hn-' + i;
+        if (text) id = 'md-hn-' + text.replace(/[^一-龥A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '') + '-' + i;
+        if (renderEl.querySelector('#' + CSS.escape(id))) id = 'md-hn-' + i;
+        h.id = id;
+        result.push({ level: level, text: text, no: no, depth: depth, id: id, el: h });
+    });
+    return result;
+}
+
+function applyMdHeadingNumbers(renderEl, items) {
+    if (!renderEl) return;
+    Array.prototype.slice.call(renderEl.querySelectorAll('.md-heading-no')).forEach(function (n) { n.remove(); });
+    if (!items || !items.length) return;
+    items.forEach(function (it) {
+        if (!it.no) return;
+        const span = document.createElement('span');
+        span.className = 'md-heading-no';
+        span.textContent = it.no;
+        it.el.insertBefore(span, it.el.firstChild);
+    });
+}
+
+function highlightTocLink(listEl, id) {
+    Array.prototype.slice.call(listEl.querySelectorAll('.md-toc-link')).forEach(function (link) {
+        const href = link.getAttribute('href');
+        link.classList.toggle('active', !!id && href === '#' + id);
+    });
+}
+
+function renderMdToc(tocEl, bodyEl, items) {
+    if (!tocEl || !bodyEl) return;
+    const listEl = document.createElement('ul');
+    listEl.className = 'md-toc-list';
+
+    if (tocEl._mdScrollHandler) { bodyEl.removeEventListener('scroll', tocEl._mdScrollHandler); tocEl._mdScrollHandler = null; }
+    if (tocEl._mdUnlockWheel) { bodyEl.removeEventListener('wheel', tocEl._mdUnlockWheel); tocEl._mdUnlockWheel = null; }
+    if (tocEl._mdUnlockTouch) { bodyEl.removeEventListener('touchstart', tocEl._mdUnlockTouch); tocEl._mdUnlockTouch = null; }
+    tocEl._mdLock = null;
+
+    items.forEach(function (it) {
+        const li = document.createElement('li');
+        li.className = 'md-toc-item';
+        const a = document.createElement('a');
+        a.className = 'md-toc-link';
+        a.href = '#' + it.id;
+        a.title = it.text;
+        const no = document.createElement('span');
+        no.className = 'md-toc-no';
+        no.textContent = it.no;
+        const txt = document.createElement('span');
+        txt.className = 'md-toc-txt';
+        txt.textContent = it.text;
+        a.appendChild(no);
+        a.appendChild(txt);
+        const depth = (typeof it.depth === 'number') ? it.depth : 0;
+        a.style.paddingLeft = (8 + Math.max(0, depth) * 12) + 'px';
+        a.addEventListener('click', function (e) {
+            e.preventDefault();
+            tocEl._mdLock = it.id;
+            highlightTocLink(listEl, it.id);
+            const target = bodyEl.querySelector('#' + CSS.escape(it.id));
+            if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+        li.appendChild(a);
+        listEl.appendChild(li);
+    });
+    tocEl.textContent = '';
+    const head = document.createElement('div');
+    head.className = 'md-toc-head';
+    head.innerHTML = '<i class="fas fa-list-ul"></i> 目录';
+    tocEl.appendChild(head);
+    tocEl.appendChild(listEl);
+
+    function syncActive() {
+        if (tocEl._mdLock) return;
+        const containerTop = bodyEl.getBoundingClientRect().top;
+        let currentId = null;
+        items.forEach(function (it) {
+            const target = bodyEl.querySelector('#' + CSS.escape(it.id));
+            if (!target) return;
+            if (target.getBoundingClientRect().top <= containerTop + 4) currentId = it.id;
+        });
+        highlightTocLink(listEl, currentId);
+    }
+    const unlock = function () { tocEl._mdLock = null; };
+    bodyEl.addEventListener('scroll', syncActive);
+    bodyEl.addEventListener('wheel', unlock, { passive: true });
+    bodyEl.addEventListener('touchstart', unlock, { passive: true });
+    tocEl._mdScrollHandler = syncActive;
+    tocEl._mdUnlockWheel = unlock;
+    tocEl._mdUnlockTouch = unlock;
+    syncActive();
+}
+
+function renderMarkdownLayout(opts) {
+    const html = renderMarkdownSafe(opts.raw || '');
+    if (!opts.bodyEl) return;
+    opts.bodyEl.innerHTML = html;
+    const items = extractMdHeadings(opts.bodyEl);
+    applyMdHeadingNumbers(opts.bodyEl, items);
+
+    if (opts.tocEl) {
+        if (items.length > 0) {
+            renderMdToc(opts.tocEl, opts.bodyEl, items);
+            opts.tocEl.style.display = '';
+        } else {
+            if (opts.tocEl._mdScrollHandler) { opts.bodyEl.removeEventListener('scroll', opts.tocEl._mdScrollHandler); opts.tocEl._mdScrollHandler = null; }
+            if (opts.tocEl._mdUnlockWheel) { opts.bodyEl.removeEventListener('wheel', opts.tocEl._mdUnlockWheel); opts.tocEl._mdUnlockWheel = null; }
+            if (opts.tocEl._mdUnlockTouch) { opts.bodyEl.removeEventListener('touchstart', opts.tocEl._mdUnlockTouch); opts.tocEl._mdUnlockTouch = null; }
+            opts.tocEl.textContent = '';
+            opts.tocEl.style.display = 'none';
+        }
+    }
+    if (opts.onReady) opts.onReady({ items: items, html: html });
+}
+
+function bindMdMode(opts) {
+    const contentEl = document.getElementById(opts.contentId);
+    const renderEl = document.getElementById(opts.renderId);
+    const btn = document.getElementById(opts.btnId);
+    const layoutEl = renderEl ? renderEl.parentElement : null;
+    const tocEl = opts.tocId ? document.getElementById(opts.tocId) : null;
+    const state = { renderOn: true };
+
+    function rerender() {
+        renderMarkdownLayout({ raw: opts.raw, bodyEl: renderEl, tocEl: tocEl });
+    }
+    function setMode(mode) {
+        const isRender = (mode === 'render');
+        state.renderOn = isRender;
+        if (layoutEl) layoutEl.style.display = isRender ? 'flex' : 'none';
+        renderEl.style.display = isRender ? 'block' : 'none';
+        contentEl.style.display = isRender ? 'none' : 'block';
+        btn.innerHTML = isRender ? '<i class="fas fa-code"></i> 源码' : '<i class="fas fa-eye"></i> 渲染';
+    }
+
+    btn._mdRaw = opts.raw;
+    btn.onclick = function () {
+        const next = (state.renderOn) ? 'source' : 'render';
+        setMode(next);
+        if (next === 'render') rerender();
+    };
+    setMode('render');
+    rerender();
+    if (contentEl) contentEl.textContent = opts.raw || '';
 }
