@@ -1037,7 +1037,7 @@ function renderTasksPage(list) {
             ${titleCell}
             <td title="${escHtml(ifacePathTip(t.path))}">${escHtml(t.path || '-')}</td>
             <td>${statusText(t.status)}</td>
-            <td class="col-date">${fmtTs(t.started_at)}</td>
+            <td class="col-date">${fmtTs(t.start_at)}</td>
             <td class="col-date">${fmtTs(t.finished_at)}</td>
             <td class="col-action">${viewBtn}</td>
         </tr>
