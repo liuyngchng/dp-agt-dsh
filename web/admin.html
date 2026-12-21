@@ -575,14 +575,19 @@
                 </div>
             </div>
 
-            <!-- 记忆预览弹窗（置于 section 外层，避免被 display:none 隐藏） -->
-            <div id="memoryModal" class="modal-overlay">
+            <!-- 记忆文件编辑弹窗（预览 + 在线编辑，沿用提示词编辑交互） -->
+            <div id="memoryModal" class="modal-overlay" onclick="if(event.target===this)closeMemoryModal()">
                 <div class="modal-lg" style="display:flex;flex-direction:column;">
                     <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                        <span id="memoryModalTitle" style="margin-right:auto;"><i class="fas fa-file-alt"></i> 记忆文件</span>
-                        <button type="button" id="memoryModeBtn" class="cfg-btn cfg-btn-reset"><i class="fas fa-code"></i> 源码</button>
-                        <button type="button" class="cfg-btn cfg-btn-reset" onclick="closeMemoryModal()"><i class="fas fa-times"></i> 关闭</button>
+                        <span id="memoryModalTitle" style="margin-right:auto;"><i class="fas fa-file-alt"></i></span>
+                        <button type="button" id="memoryModeBtn" class="cfg-btn cfg-btn-reset" onclick="toggleMemoryView()"><i class="fas fa-edit"></i> 编辑</button>
+                        <button type="button" id="memorySaveBtn" class="cfg-btn cfg-btn-save" onclick="saveMemoryEdit()" style="display:none;"><i class="fas fa-check"></i> 保存</button>
+                        <button type="button" id="memoryCloseBtn" class="cfg-btn cfg-btn-reset" onclick="closeMemoryModal()"><i class="fas fa-times"></i> 关闭</button>
                     </h3>
+                    <textarea id="memoryEditor" spellcheck="false" wrap="soft" style="flex:1;min-height:0;margin-top:16px;padding:14px;background:#1e1e1e;color:#f8f8f2;border:1px solid #444;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;line-height:1.5;resize:none;white-space:pre-wrap;overflow-wrap:break-word;overflow-y:auto;overflow-x:hidden;display:none;"></textarea>
+                    <div id="memoryEditBar" style="display:none;flex-shrink:0;margin-top:12px;align-items:center;gap:8px;">
+                        <span style="color:#888;font-size:0.78rem;">保存即写回 <code>data/memory/</code>，下一个新任务生效；多人同时修改会做冲突检测。</span>
+                    </div>
                     <pre id="memoryContent" style="flex:1;min-height:0;overflow:auto;margin-top:16px;padding:14px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.82rem;font-family:'SF Mono','Consolas',monospace;white-space:pre-wrap;word-break:break-all;display:none;"></pre>
                     <div id="memoryMdLayout" style="flex:1;min-height:0;margin-top:16px;display:none;">
                         <aside id="memoryToc" class="md-toc"></aside>

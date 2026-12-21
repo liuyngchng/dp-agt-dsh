@@ -902,7 +902,7 @@ async function loadMemories() {
                 '<td>' + title + '</td>' +
                 '<td>' + size + '</td>' +
                 '<td class="col-action">' +
-                '<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="previewMemory(\'' + escJs(m.filename) + '\')" title="预览" style="margin-right:4px;"><i class="fas fa-eye"></i></button>' +
+                '<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="previewMemory(\'' + escJs(m.filename) + '\')" title="编辑" style="margin-right:4px;"><i class="fas fa-edit"></i></button>' +
                 '<button class="cfg-btn-danger-sm" onclick="deleteMemoryFile(\'' + escJs(m.filename) + '\')" title="删除"><i class="fas fa-trash-alt"></i></button>' +
                 '</td></tr>';
         }).join('');
@@ -943,18 +943,197 @@ async function uploadMemory() {
     switchMemoryTab('list');
 }
 
+// ==== 记忆文件在线编辑（沿用提示词编辑交互：预览 / 编辑 / 乐观锁冲突检测） ====
+let _memoryEditState = { filename: '', baseHash: '', original: '', viewMode: 'render', editing: false };
+let _memoryMdState = { raw: '' };
+
+function renderMemoryLayout() {
+    const bodyEl = document.getElementById('memoryRender');
+    const tocEl = document.getElementById('memoryToc');
+    if (!bodyEl) return;
+    renderMarkdownLayout({ raw: _memoryMdState.raw, bodyEl: bodyEl, tocEl: tocEl });
+}
+
+// 按当前状态统一控制记忆弹窗各元素的显隐
+function _applyMemoryView() {
+    const render = document.getElementById('memoryRender');
+    const layout = document.getElementById('memoryMdLayout');
+    const content = document.getElementById('memoryContent'); // 只读源码 pre
+    const editor = document.getElementById('memoryEditor');   // 可编辑 textarea
+    const editBar = document.getElementById('memoryEditBar'); // 编辑提示栏
+    const saveBtn = document.getElementById('memorySaveBtn'); // 顶部保存
+    const closeBtn = document.getElementById('memoryCloseBtn'); // 顶部关闭/取消
+    const btn = document.getElementById('memoryModeBtn');
+
+    const isRender = _memoryEditState.viewMode === 'render';
+    const editing = !isRender && _memoryEditState.editing;
+
+    render.style.display = isRender ? 'block' : 'none';
+    layout.style.display = isRender ? 'flex' : 'none';
+    content.style.display = (!isRender && !editing) ? 'block' : 'none';
+    editor.style.display = (!isRender && editing) ? 'block' : 'none';
+    editBar.style.display = (!isRender && editing) ? 'flex' : 'none';
+    if (saveBtn) saveBtn.style.display = (!isRender && editing) ? 'inline-block' : 'none';
+
+    // 编辑态下「关闭」改名为「取消」：放弃改动并回到预览态；预览态才是真正关闭弹窗
+    if (closeBtn) closeBtn.innerHTML = (!isRender && editing) ? '取消' : '<i class="fas fa-times"></i> 关闭';
+
+    // 切换按钮：编辑态下隐藏；预览态显示「编辑」
+    if (btn) {
+        btn.style.display = editing ? 'none' : 'inline-block';
+        if (!editing) {
+            btn.innerHTML = isRender ? '<i class="fas fa-edit"></i> 编辑' : '<i class="fas fa-eye"></i> 渲染';
+        }
+    }
+}
+
 async function previewMemory(filename) {
     try {
         const res = await fetch(API + '/memory/' + encodeURIComponent(filename) + '/content');
         const json = await res.json();
-        if (json.code !== 0) return toast(json.message || '读取失败', 'error');
+        if (json.code !== 0) {
+            toast(json.message || '获取失败', 'error');
+            return;
+        }
+        _memoryEditState.filename = filename;
+        _memoryEditState.baseHash = json.data.hash || '';
+        _memoryEditState.original = '';
+        _memoryEditState.viewMode = 'render';
+        _memoryEditState.editing = false;
         document.getElementById('memoryModalTitle').innerHTML = '<i class="fas fa-file-alt"></i> ' + escHtml(filename);
-        bindMdMode({ contentId: 'memoryContent', renderId: 'memoryRender', tocId: 'memoryToc', btnId: 'memoryModeBtn', raw: json.data.content || '' });
+        _memoryMdState.raw = json.data.content || '';
+        renderMemoryLayout();
+        document.getElementById('memoryContent').textContent = json.data.content || '';
+        document.getElementById('memoryEditor').value = '';
+        _applyMemoryView();
         document.getElementById('memoryModal').classList.add('show');
-    } catch (err) { toast('读取失败: ' + err.message, 'error'); }
+    } catch (err) {
+        toast('预览失败: ' + err.message, 'error');
+    }
+}
+
+// 「编辑 / 预览」切换：编辑态即可编辑的源码
+function toggleMemoryView() {
+    if (_memoryEditState.viewMode === 'render') {
+        enterMemoryEdit();
+    } else {
+        // 编辑 → 预览：编辑态下有未保存改动时二次确认
+        if (_memoryEditState.editing) {
+            const editor = document.getElementById('memoryEditor');
+            if (editor && editor.value !== _memoryEditState.original) {
+                if (!confirm('有未保存的改动，切换回预览将丢失修改，确定继续？')) return;
+            }
+        }
+        _memoryEditState.viewMode = 'render';
+        _memoryEditState.editing = false;
+        _applyMemoryView();
+    }
+}
+
+// 进入编辑态：先拉取服务端最新内容 + 哈希（不直接使用预览缓存，避免过期）
+async function enterMemoryEdit() {
+    const filename = _memoryEditState.filename;
+    if (!filename) return toast('未定位到文件', 'error');
+    try {
+        const res = await fetch(API + '/memory/' + encodeURIComponent(filename) + '/content');
+        const json = await res.json();
+        if (json.code !== 0) {
+            toast(json.message || '读取失败', 'error');
+            return;
+        }
+        _memoryEditState.baseHash = json.data.hash || '';
+        _memoryEditState.original = json.data.content || '';
+        document.getElementById('memoryEditor').value = json.data.content || '';
+        _memoryEditState.viewMode = 'source';
+        _memoryEditState.editing = true;
+        _applyMemoryView();
+        document.getElementById('memoryEditor').focus();
+    } catch (err) {
+        toast('读取失败: ' + err.message, 'error');
+    }
+}
+
+// 保存：带 base_hash 提交，遇 409 弹出冲突处理
+async function saveMemoryEdit(force) {
+    const filename = _memoryEditState.filename;
+    const content = document.getElementById('memoryEditor').value;
+    if (!filename) return toast('未定位到文件', 'error');
+    try {
+        const res = await fetch(API + '/memory/' + encodeURIComponent(filename), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ content, base_hash: _memoryEditState.baseHash, force: !!force }),
+        });
+        const json = await res.json();
+        if (res.status === 409) {
+            // 冲突：把服务端最新内容呈现给用户，提供「强制覆盖」
+            const serverContent = (json.data && json.data.content) || '';
+            const serverHash = (json.data && json.data.hash) || '';
+            showMemoryConflict(filename, serverContent, serverHash);
+            return;
+        }
+        if (json.code !== 0) {
+            toast(json.message || '保存失败', 'error');
+            return;
+        }
+        toast('保存成功，下一个新任务生效');
+        // 更新基准哈希与原始内容，回到预览态，并刷新列表
+        _memoryEditState.baseHash = (json.data && json.data.hash) || '';
+        _memoryEditState.original = content;
+        _memoryMdState.raw = content;
+        renderMemoryLayout();
+        document.getElementById('memoryContent').textContent = content;
+        _memoryEditState.viewMode = 'render';
+        _memoryEditState.editing = false;
+        _applyMemoryView();
+        loadMemories();
+    } catch (err) {
+        toast('保存失败: ' + err.message, 'error');
+    }
+}
+
+// 冲突弹窗：对比服务端最新内容与本地改动，提供取消 / 强制覆盖
+function showMemoryConflict(filename, serverContent, serverHash) {
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-overlay show';
+    wrap.innerHTML =
+        '<div class="modal-lg" style="display:flex;flex-direction:column;">'
+        + '<h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;"><i class="fas fa-triangle-exclamation" style="color:#e65100;"></i> 检测到冲突</h3>'
+        + '<p style="margin:12px 0 0;color:#555;font-size:0.85rem;">文件 <code>' + escHtml(filename) + '</code> 已被他人或上传包修改。你的改动尚未保存。</p>'
+        + '<div style="margin-top:16px;flex:1;min-height:0;overflow:auto;">'
+        + '<div style="font-weight:600;margin-bottom:6px;color:#2c3e50;">服务端最新内容：</div>'
+        + '<pre style="margin:0 0 16px;padding:12px;background:#2d2d2d;color:#f8f8f2;border-radius:8px;font-size:0.8rem;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;">' + escHtml(serverContent) + '</pre>'
+        + '<div style="font-weight:600;margin-bottom:6px;color:#2c3e50;">你的本地改动：</div>'
+        + '<pre style="margin:0;padding:12px;background:#1e1e1e;color:#f8f8f2;border-radius:8px;font-size:0.8rem;white-space:pre-wrap;word-break:break-all;max-height:240px;overflow:auto;">' + escHtml(document.getElementById('memoryEditor').value) + '</pre>'
+        + '</div>'
+        + '<div class="modal-actions">'
+        + '<button type="button" class="cfg-btn cfg-btn-reset" onclick="this.closest(\'.modal-overlay\').remove()"><i class="fas fa-times"></i> 取消</button>'
+        + '<button type="button" class="cfg-btn cfg-btn-save" onclick="forceOverwriteMemory(\'' + escJs(serverHash) + '\', this)"><i class="fas fa-triangle-exclamation"></i> 强制覆盖</button>'
+        + '</div>'
+        + '</div>';
+    document.body.appendChild(wrap);
+    wrap.addEventListener('click', function(e) { if (e.target === wrap) wrap.remove(); });
+}
+
+// 强制覆盖：以当前编辑框内容 + 服务端最新 hash 作为 base，跳过冲突校验
+function forceOverwriteMemory(serverHash, btn) {
+    btn.closest('.modal-overlay').remove();
+    _memoryEditState.baseHash = serverHash;
+    saveMemoryEdit(true);
 }
 
 function closeMemoryModal() {
+    // 编辑态下「关闭」按钮文案为「取消」：放弃改动并回到预览态，不真正关闭弹窗
+    if (_memoryEditState.editing) {
+        const editor = document.getElementById('memoryEditor');
+        if (editor && editor.value !== _memoryEditState.original) {
+            if (!confirm('有未保存的改动，确定放弃修改？')) return;
+        }
+        _memoryEditState.viewMode = 'render';
+        _memoryEditState.editing = false;
+        _applyMemoryView();
+        return;
+    }
     document.getElementById('memoryModal').classList.remove('show');
 }
 
@@ -1029,6 +1208,10 @@ function renderTasksPage(list) {
         const stopBtn = canStop
             ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-danger" onclick="event.stopPropagation();stopTask('${taskId}', '${escHtml(t.status || '')}')" title="停止任务" style="margin-left:4px;"><i class="fas fa-stop"></i></button>`
             : '';
+        // 工作目录：仅管理员可见（同 stopBtn），只要有 session_id 就能看，不受会话是否关闭限制（文件保留到 retention 清理）
+        const filesBtn = (_isAdmin && hasSession)
+            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(t.session_id)}', '${escHtml(t.session_id)}')" title="工作目录" style="margin-left:4px;"><i class="fas fa-folder-open"></i></button>`
+            : '';
         const titleCell = showTitle
             ? `<td class="col-title"><span title="${escHtml(title)}" onclick="toggleRowDetail('${rid}')" style="cursor:pointer;color:#4b6cb7;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:4px;">${titleDisplay}</span></td>`
             : '';
@@ -1048,7 +1231,7 @@ function renderTasksPage(list) {
                     <span><span class="audit-info-label">Task ID:</span> ${taskId}</span>
                     <span><span class="audit-info-label">创建时间:</span> ${fmtTs(t.created_at)}</span>
                     <span><span class="audit-info-label">执行节点:</span> ${escHtml(t.runner_name || '本机')}</span>
-                    <span style="margin-left:auto;">${stopBtn}</span>
+                    <span style="margin-left:auto;">${stopBtn}${filesBtn}</span>
                 </div>
             </td>
         </tr>`;

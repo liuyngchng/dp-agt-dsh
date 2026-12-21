@@ -513,9 +513,12 @@ func main() {
 			}
 			return
 		}
-		if r.Method == "DELETE" {
+		switch r.Method {
+		case "PUT":
+			ah.HandleMemoryUpdate(w, r)
+		case "DELETE":
 			ah.HandleMemoryDelete(w, r)
-		} else {
+		default:
 			http.NotFound(w, r)
 		}
 	})

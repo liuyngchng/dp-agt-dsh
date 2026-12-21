@@ -1806,7 +1806,84 @@ func (h *AdminHandler) HandleMemoryContent(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, 404, resp(1001, "记忆文件不存在", "", "", nil))
 		return
 	}
-	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{"filename": filename, "content": content}))
+	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{
+		"filename": filename,
+		"content":  content,
+		"hash":     contentHash(content),
+	}))
+}
+
+// HandleMemoryUpdate 在线保存单个记忆 .md 文件（乐观锁：基于内容哈希的冲突检测，同提示词编辑）。
+func (h *AdminHandler) HandleMemoryUpdate(w http.ResponseWriter, r *http.Request) {
+	filename := strings.TrimPrefix(r.URL.Path, "/admin/memory/")
+	var body struct {
+		Content  string `json:"content"`
+		BaseHash string `json:"base_hash"`
+		Force    bool   `json:"force"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeJSON(w, 400, resp(1001, "无效的请求体", "", "", nil))
+		return
+	}
+	if body.Content == "" {
+		writeJSON(w, 400, resp(1001, "缺少 content", "", "", nil))
+		return
+	}
+
+	current, ok := engine.GetMemory(h.cfg.Sys.DataDir, filename)
+	if !ok {
+		writeJSON(w, 404, resp(1001, "记忆文件不存在", "", "", nil))
+		return
+	}
+
+	currentHash := contentHash(current)
+	// 乐观锁：保存前内容已被他人/上传包改动，且未显式强制覆盖 → 409 返回服务端最新内容
+	if !body.Force && body.BaseHash != "" && body.BaseHash != currentHash {
+		writeJSON(w, 409, resp(1001, "文件已被他人修改，保存失败", "", "", map[string]interface{}{
+			"filename": filename, "content": current, "hash": currentHash,
+		}))
+		return
+	}
+
+	// 规模校验：与上传保持一致（单文件 ≤ 100KB，总量 ≤ 2MB）
+	bytes := int64(len(body.Content))
+	if bytes > 100*1024 {
+		writeJSON(w, 400, resp(1001,
+			fmt.Sprintf("文件超过单文件上限 100KB（当前 %.1fKB），请精简内容后重试", float64(bytes)/1024), "", "", nil))
+		return
+	}
+	othersTotal := int64(0)
+	for _, m := range engine.ListMemories(h.cfg.Sys.DataDir) {
+		if m.Filename != filename {
+			othersTotal += m.Size
+		}
+	}
+	if othersTotal+bytes > 2*1024*1024 {
+		writeJSON(w, 400, resp(1001, "记忆库总量将超过上限 2MB，请精简内容", "", "", nil))
+		return
+	}
+
+	safe, err := engine.SaveMemory(h.cfg.Sys.DataDir, filename, body.Content)
+	if err != nil {
+		slog.Error("memory_save_failed", "filename", filename, "err", err)
+		writeJSON(w, 500, resp(1001, "写入失败，请检查服务端目录权限", "", "", nil))
+		return
+	}
+
+	username := ""
+	if u, _ := currentUser(r); u != "" {
+		username = u
+	}
+	ip := clientIP(r)
+	slog.Info("memory_updated", "by", username, "from_ip", ip, "filename", safe, "force", body.Force)
+
+	// 保存后自动全量推送到所有已配置的 runner（新 session 才生效；失败不阻塞保存结果）
+	h.syncMemoryToRunners()
+
+	writeJSON(w, 200, resp(0, "保存成功", "", "", map[string]interface{}{
+		"filename": safe,
+		"hash":     contentHash(body.Content),
+	}))
 }
 
 func (h *AdminHandler) HandleMemoryUpload(w http.ResponseWriter, r *http.Request) {
