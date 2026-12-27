@@ -89,10 +89,34 @@ func main() {
 	promptFiles, _ := engine.ScanPromptsDir(cfg.Sys.DataDir)
 	if len(promptFiles) > 0 {
 		for _, pf := range promptFiles {
-			_ = s.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "")
+			_ = s.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "", pf.MtimeMs)
 		}
 		slog.Info("synced interfaces from prompts/", "count", len(promptFiles))
 	}
+
+	// 每 2 小时全量重扫 prompts/ 缓存：兜底对齐磁盘（清理已删除文件、发现新增文件）。
+	// 单次任务读取已通过 LoadPromptFromDisk 保证最新，此处仅处理「目录级」变化。
+	go func() {
+		const interval = 2 * time.Hour
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range ticker.C {
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						slog.Warn("prompts_cache_rescan_panic", "err", r)
+					}
+				}()
+				engine.InitPrompts(cfg.Sys.DataDir)
+				pfs, _ := engine.ScanPromptsDir(cfg.Sys.DataDir)
+				for _, pf := range pfs {
+					_ = s.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "", pf.MtimeMs)
+				}
+				slog.Info("prompts_cache_rescan_done", "count", len(pfs))
+			}()
+		}
+	}()
+	slog.Info("prompts_cache_rescan_scheduled", "interval", "2h")
 
 	// 任务队列
 	q := engine.NewQueue(cfg, s)
@@ -207,6 +231,13 @@ func main() {
 			ah.HandleAdminTaskDetail(w, r)
 		case "DELETE":
 			ah.HandleAdminTaskCancel(w, r)
+		case "POST":
+			// 重跑：POST /admin/tasks/:task_id/rerun
+			if strings.HasSuffix(strings.Trim(r.URL.Path, "/"), "/rerun") {
+				ah.HandleAdminTaskRerun(w, r)
+				return
+			}
+			http.NotFound(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -545,6 +576,14 @@ func main() {
 		if strings.HasSuffix(path, "/file-download") {
 			if r.Method == "GET" {
 				ah.HandleSessionFileDownload(w, r)
+			} else {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if strings.HasSuffix(path, "/file-raw") {
+			if r.Method == "GET" {
+				ah.HandleSessionFileRaw(w, r)
 			} else {
 				http.NotFound(w, r)
 			}

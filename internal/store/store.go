@@ -305,15 +305,35 @@ func (s *Store) GetInterfaceByPath(path string) (*AgentInterface, error) {
 	return &iface, nil
 }
 
-func (s *Store) UpsertInterface(id, name, p, prompt string) error {
-	now := time.Now().UnixMilli()
-	ts := timeFmt(now)
-	_, err := s.db.Exec(
+// UpsertInterface 写入/更新访问路径映射。
+// mtimeMs 为文件系统修改时间（Unix 毫秒）；0 表示未提供，退化为当前时间。
+// 「更新时间」以文件 mtime 为准（与用户电脑上看到的一致）；只有 name 或 mtime 真正
+// 变化才更新 updated_at/updated_ts，避免每次启动/扫描误刷所有路径。
+func (s *Store) UpsertInterface(id, name, p, prompt string, mtimeMs int64) error {
+	if mtimeMs <= 0 {
+		mtimeMs = time.Now().UnixMilli()
+	}
+	ts := timeFmt(mtimeMs)
+
+	// 已有行：仅当 name 或 mtime 变化才更新。
+	var prevName string
+	var prevUpdatedTs int64
+	err := s.db.QueryRow(`SELECT COALESCE(name,''), COALESCE(updated_ts,0) FROM agent_interfaces WHERE path = ?`, p).
+		Scan(&prevName, &prevUpdatedTs)
+	if err == nil {
+		if prevName == name && prevUpdatedTs == mtimeMs {
+			return nil
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	_, err = s.db.Exec(
 		`INSERT INTO agent_interfaces (id, name, path, prompt, created_at, updated_at, created_ts, updated_ts)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(path) DO UPDATE SET name=excluded.name, prompt=excluded.prompt,
 		 updated_at=excluded.updated_at, updated_ts=excluded.updated_ts`,
-		id, name, p, prompt, ts, ts, now, now,
+		id, name, p, prompt, ts, ts, mtimeMs, mtimeMs,
 	)
 	return err
 }
@@ -1722,6 +1742,11 @@ func (s *Store) columnExists(table, column string) bool {
 
 func timeFmt(ms int64) string {
 	return time.UnixMilli(ms).Format("2006-01-02 15:04:05.000")
+}
+
+// TimeFmt 导出时间格式化，供 gateway 等外部包使用。
+func TimeFmt(ms int64) string {
+	return timeFmt(ms)
 }
 
 // rebuildSessionsTable 把旧 linkid 主键的 sessions 表重建为 session_key 语义。

@@ -147,5 +147,7 @@ curl -s -k --noproxy '*' -w'\n' -X POST "${DP_DOC_DOC_UTIL_URL}/convert/doc" \
       或任何屏幕文本中输出其值。读取环境变量时，直接用 `$变量名` 拼入 curl 命令，不要单独 echo 打印；
       若确需 echo 检查变量是否存在，用 `echo ${DP_XXX:+已配置}` 仅输出状态，不输出值。
       环境变量值即使出现在工具返回中，也不要重复引用、总结或解释其内容。
+12. 临时文件请放在当前工作目录下，不要放在 `/tmp`；`/tmp` 被多个任务共享，可能导致文件冲突。
+      如必须用 `/tmp`，请在文件名中包含当前工作目录名（`$(basename "$PWD")`）以避免冲突。
 
 {{section:callback:callback.url}}

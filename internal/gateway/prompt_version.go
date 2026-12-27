@@ -136,7 +136,7 @@ func (h *AdminHandler) HandlePromptFileSave(w http.ResponseWriter, r *http.Reque
 func (h *AdminHandler) syncInterfacesFromPrompts() {
 	promptFiles, _ := engine.ScanPromptsDir(h.cfg.Sys.DataDir)
 	for _, pf := range promptFiles {
-		_ = h.store.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "")
+		_ = h.store.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "", pf.MtimeMs)
 	}
 }
 

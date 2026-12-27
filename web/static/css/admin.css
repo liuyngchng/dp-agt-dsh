@@ -706,6 +706,8 @@ input[type="checkbox"] {
 #section-audit .table-scroll {
     height: 36rem;
     overflow-y: auto;
+    /* 始终为垂直滚动条预留槽位，避免展开行导致滚动条出现/消失时表格列宽抖动 */
+    scrollbar-gutter: stable;
 }
 
 .result-table {

@@ -18,6 +18,7 @@ type PromptFile struct {
 	Path     string // 访问路径，如 "doc/start"
 	Name     string // 从文件中提取的标题
 	Content  string // 文件内容
+	MtimeMs  int64  // 文件系统修改时间（Unix 毫秒时间戳），页面「更新时间」以此为准
 }
 
 // ScanPromptsDir 扫描 prompts/ 目录，返回 path → PromptFile 映射
@@ -69,7 +70,12 @@ func walk(dir, prefix string, m map[string]*PromptFile, list *[]PromptFile) {
 				title = re.FindStringSubmatch(text)[1]
 			}
 
-			pf := &PromptFile{Filename: rel, Path: relPath, Name: title, Content: text}
+			var mtimeMs int64
+			if info, err := os.Stat(full); err == nil {
+				mtimeMs = info.ModTime().UnixMilli()
+			}
+
+			pf := &PromptFile{Filename: rel, Path: relPath, Name: title, Content: text, MtimeMs: mtimeMs}
 			m[relPath] = pf
 			*list = append(*list, *pf)
 		}

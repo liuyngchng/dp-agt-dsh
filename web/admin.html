@@ -255,6 +255,37 @@
                         <div id="taskDetail" style="margin-top:20px;flex:1;min-height:0;display:flex;flex-direction:column;"></div>
                     </div>
                 </div>
+
+                <!-- 重跑任务弹窗 -->
+                <div id="rerunModal" class="modal-overlay" onclick="if(event.target===this)closeRerunModal()">
+                    <div class="modal-sm">
+                        <h3><i class="fas fa-redo"></i> 重跑任务</h3>
+                        <div style="font-size:0.88rem;color:#555;margin:12px 0 18px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <span style="color:#888;">访问路径</span>
+                            <code id="rerunPath" style="background:#f5f6fa;padding:2px 8px;border-radius:4px;border:1px solid #e3e8ef;">-</code>
+                            <span id="rerunName" style="color:#999;font-size:0.82rem;"></span>
+                        </div>
+                        <div class="form-g">
+                            <label>会话策略 <span style="color:#e53935;">*</span></label>
+                            <div style="display:flex;flex-direction:column;gap:8px;margin-top:4px;">
+                                <label style="display:flex;align-items:center;gap:8px;font-weight:400;cursor:pointer;">
+                                    <input type="radio" name="rerunSessionMode" value="new" checked>
+                                    <span>新建会话</span>
+                                </label>
+                                <div style="font-size:0.78rem;color:#888;margin-left:24px;">从头重新执行，不受上次上下文/幻觉影响。</div>
+                                <label style="display:flex;align-items:center;gap:8px;font-weight:400;cursor:pointer;">
+                                    <input type="radio" name="rerunSessionMode" value="reuse">
+                                    <span>复用原会话</span>
+                                </label>
+                                <div style="font-size:0.78rem;color:#888;margin-left:24px;">接续上次对话上下文继续执行（仅原会话仍有效时）。</div>
+                            </div>
+                        </div>
+                        <div class="modal-actions">
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closeRerunModal()"><i class="fas fa-times"></i> 取消</button>
+                            <button type="button" class="cfg-btn cfg-btn-save" onclick="confirmRerunTask()"><i class="fas fa-check"></i> 重跑</button>
+                        </div>
+                    </div>
+                </div>
             </div>
 
                 
@@ -374,6 +405,20 @@
                             <div id="sessionFilePreviewRender" class="md-render md-body"></div>
                         </div>
                         <div id="sessionFilePreviewImage" style="flex:1;min-height:0;overflow:auto;margin-top:16px;text-align:center;display:none;"></div>
+                        <div id="sessionFilePreviewPdf" style="flex:1;min-height:0;margin-top:16px;display:none;flex-direction:column;overflow:hidden;">
+                            <div id="pdfToolbar" style="display:flex;align-items:center;gap:6px;padding:8px 12px;background:#f8f9fb;border:1px solid #e8eaed;border-bottom:none;border-radius:8px 8px 0 0;flex-shrink:0;">
+                                <button id="pdfPrev" class="cfg-btn-sm" title="上一页"><i class="fas fa-chevron-left"></i></button>
+                                <span id="pdfPageInfo" style="font-size:0.82rem;color:#555;min-width:56px;text-align:center;">- / -</span>
+                                <button id="pdfNext" class="cfg-btn-sm" title="下一页"><i class="fas fa-chevron-right"></i></button>
+                                <span style="flex:1;"></span>
+                                <button id="pdfZoomOut" class="cfg-btn-sm" title="缩小"><i class="fas fa-search-minus"></i></button>
+                                <span id="pdfZoomLabel" style="font-size:0.82rem;color:#555;min-width:44px;text-align:center;">100%</span>
+                                <button id="pdfZoomIn" class="cfg-btn-sm" title="放大"><i class="fas fa-search-plus"></i></button>
+                            </div>
+                            <div id="pdfCanvasWrap" style="flex:1;overflow:auto;background:#525659;border:1px solid #e8eaed;border-top:none;border-radius:0 0 8px 8px;display:flex;justify-content:center;">
+                                <canvas id="pdfCanvas" style="margin:16px auto;box-shadow:0 2px 16px rgba(0,0,0,0.35);"></canvas>
+                            </div>
+                        </div>
                         <div id="sessionFilePreviewLoading" style="flex:1;min-height:0;margin-top:16px;text-align:center;color:#999;padding:24px;display:none;">加载中...</div>
                     </div>
                 </div>
@@ -681,6 +726,7 @@
 <script src="/static/lib/marked/marked.min.js"></script>
 <script src="/static/lib/dompurify/purify.min.js"></script>
 <script src="/static/lib/highlight/highlight.min.js"></script>
+<script type="module" src="/static/lib/pdfjs/pdf.min.mjs"></script>
 <script src="/static/js/admin.js"></script>
 </body>
 </html>

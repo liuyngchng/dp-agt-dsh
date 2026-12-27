@@ -99,6 +99,24 @@ func (q *Queue) Dispatcher() *runner.Dispatcher {
 //	code==0     → 入队成功，item 非 nil
 //	code==2002  → 队列已满，msg 含详情
 func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interface{}, bodyJSON string) (code int, msg string, item *QueueItem) {
+	return q.TryEnqueueOpts(iface, body, bodyJSON, EnqueueOptions{})
+}
+
+// EnqueueOptions 入队选项。
+type EnqueueOptions struct {
+	// ForceNewSession 为 true 时跳过 session_key 提取，任务新建会话、不复用旧上下文
+	//（重跑等场景，避免接续上次的上下文/幻觉）。
+	ForceNewSession bool
+}
+
+// TryEnqueueOpts 原子地完成「队列上限检查 + 写 DB + 入队」，支持可选参数。
+// 同 session_key 不拒绝，而是由 pump 按分组串行执行（对齐 dp-agt）。
+//
+// 返回值：
+//
+//	code==0     → 入队成功，item 非 nil
+//	code==2002  → 队列已满，msg 含详情
+func (q *Queue) TryEnqueueOpts(iface *store.AgentInterface, body map[string]interface{}, bodyJSON string, opts EnqueueOptions) (code int, msg string, item *QueueItem) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -119,7 +137,11 @@ func (q *Queue) TryEnqueue(iface *store.AgentInterface, body map[string]interfac
 		bodyJSON = string(b)
 	}
 
-	sessionKey := ExtractFieldValue(body, EffectiveSessionKeyPath(q.store, q.cfg.Sys.SessionKey))
+	// ForceNewSession：跳过 session_key 提取，使任务新建会话、不复用旧上下文。
+	sessionKey := ""
+	if !opts.ForceNewSession {
+		sessionKey = ExtractFieldValue(body, EffectiveSessionKeyPath(q.store, q.cfg.Sys.SessionKey))
+	}
 	title := ExtractFieldValue(body, EffectiveDisplayFieldPath(q.store, q.cfg.Sys.DisplayField))
 
 	resp := fmt.Sprintf(`{"code":0,"timestamp":"%s","message":"success","task_id":"%s","linkid":"%s"}`,

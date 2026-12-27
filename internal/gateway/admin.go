@@ -188,7 +188,7 @@ func (h *AdminHandler) HandlePromptRefresh(w http.ResponseWriter, r *http.Reques
 	engine.InitPrompts(h.cfg.Sys.DataDir)
 	promptFiles, _ := engine.ScanPromptsDir(h.cfg.Sys.DataDir)
 	for _, pf := range promptFiles {
-		_ = h.store.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "")
+		_ = h.store.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "", pf.MtimeMs)
 	}
 	slog.Info("prompt_cache_refreshed", "count", len(promptFiles))
 	writeJSON(w, http.StatusOK, resp(0, "提示词缓存已刷新", "", "", map[string]interface{}{"count": len(promptFiles)}))
@@ -251,7 +251,12 @@ func (h *AdminHandler) HandleListInterfaces(w http.ResponseWriter, r *http.Reque
 
 	var out []map[string]interface{}
 	for _, pf := range promptFiles {
+		// 「更新时间」以文件系统 mtime 为准（与用户电脑上看到的一致）；
+		// 文件已从磁盘删除时无 pf，DB 残留会由同步逻辑清理。
 		updated := updatedByPath[pf.Path]
+		if pf.MtimeMs > 0 {
+			updated = store.TimeFmt(pf.MtimeMs)
+		}
 		out = append(out, map[string]interface{}{
 			"path":       pf.Path,
 			"name":       pf.Name,
@@ -451,6 +456,64 @@ func (h *AdminHandler) HandleAdminTaskCancel(w http.ResponseWriter, r *http.Requ
 	default:
 		writeJSON(w, 400, resp(1001, "未找到可取消的任务", "", task.LinkID, nil))
 	}
+}
+
+// HandleAdminTaskRerun 重跑任务：复用原 path + request_body，会话策略可选。
+// reuse_session=true 沿用原会话（复用上下文）；false（默认）强制新建会话。
+func (h *AdminHandler) HandleAdminTaskRerun(w http.ResponseWriter, r *http.Request) {
+	taskID := strings.TrimPrefix(r.URL.Path, "/admin/tasks/")
+	taskID = strings.TrimSuffix(taskID, "/rerun")
+	taskID = strings.Trim(taskID, "/")
+	if taskID == "" {
+		writeJSON(w, 400, resp(1001, "缺少 task_id", "", "", nil))
+		return
+	}
+
+	var req struct {
+		ReuseSession bool `json:"reuse_session"`
+	}
+	_ = readJSON(r, &req)
+
+	task, _ := h.store.GetTaskLog(taskID)
+	if task == nil {
+		writeJSON(w, 404, resp(1001, "任务不存在", "", "", nil))
+		return
+	}
+	if task.RequestBody == "" {
+		writeJSON(w, 400, resp(1001, "原任务缺少请求体，无法重跑", "", task.LinkID, nil))
+		return
+	}
+
+	var body map[string]interface{}
+	if err := json.Unmarshal([]byte(task.RequestBody), &body); err != nil || body == nil {
+		writeJSON(w, 400, resp(1001, "原任务请求体解析失败，无法重跑", "", task.LinkID, nil))
+		return
+	}
+
+	iface, err := h.store.GetInterfaceByPath(task.Path)
+	if err != nil || iface == nil {
+		writeJSON(w, 404, resp(1001, "接口不存在: "+task.Path, "", task.LinkID, nil))
+		return
+	}
+
+	// forceNewSession 仅在「不复用会话」时启用；复用则走正常 session_key 提取。
+	code, msg, item := h.queue.TryEnqueueOpts(iface, body, task.RequestBody, engine.EnqueueOptions{
+		ForceNewSession: !req.ReuseSession,
+	})
+	if code == 2002 {
+		writeJSON(w, http.StatusServiceUnavailable, resp(2002, msg, "", task.LinkID, nil))
+		return
+	}
+	if item == nil {
+		writeJSON(w, 500, resp(5000, "入队失败", "", task.LinkID, nil))
+		return
+	}
+
+	go h.queue.Pump()
+	slog.Info("admin_rerun_task_enqueued", "task", taskID, "new_task", item.TaskID, "path", task.Path, "reuse_session", req.ReuseSession)
+	writeJSON(w, 200, resp(0, "success", item.TaskID, task.LinkID, map[string]interface{}{
+		"task_id": item.TaskID,
+	}))
 }
 
 // ── SSE 流 ──
@@ -1781,7 +1844,7 @@ func (h *AdminHandler) HandlePromptTarUpload(w http.ResponseWriter, r *http.Requ
 	engine.InitPrompts(h.cfg.Sys.DataDir)
 	promptFiles, _ := engine.ScanPromptsDir(h.cfg.Sys.DataDir)
 	for _, pf := range promptFiles {
-		_ = h.store.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "")
+		_ = h.store.UpsertInterface(pf.Path+"-id", pf.Name, pf.Path, "", pf.MtimeMs)
 	}
 
 	fileList := make([]string, 0, len(files))
@@ -2449,6 +2512,158 @@ func (h *AdminHandler) HandleSessionFileDownload(w http.ResponseWriter, r *http.
 	w.Header().Set("Content-Disposition", `attachment; filename="`+url.PathEscape(basename)+`"`)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size()))
 	http.ServeFile(w, r, fullPath)
+}
+
+// HandleSessionFileRaw 以原始二进制流返回可预览 PDF（原生 .pdf 或 .doc/.docx 经 doc-util 转 PDF）。
+// 供前端 pdf.js 直接渲染，避免把 PDF base64 化后塞进 JSON 造成的体积膨胀与 data URL 限制。
+func (h *AdminHandler) HandleSessionFileRaw(w http.ResponseWriter, r *http.Request) {
+	sessionID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/admin/sessions/"), "/file-raw")
+	sessionID = strings.Trim(sessionID, "/")
+	relPath := r.URL.Query().Get("path")
+	if sessionID == "" {
+		writeJSON(w, 400, resp(1001, "缺少 session_id", "", "", nil))
+		return
+	}
+	if relPath == "" {
+		writeJSON(w, 400, resp(1001, "缺少 path 参数", "", "", nil))
+		return
+	}
+
+	session, _ := h.store.GetSession(sessionID)
+	if session == nil {
+		writeJSON(w, 404, resp(1001, "会话不存在", "", "", nil))
+		return
+	}
+
+	base := filepath.Base(relPath)
+	ext := strings.ToLower(filepath.Ext(base))
+	ext = strings.TrimPrefix(ext, ".")
+	isWord := ext == "doc" || ext == "docx"
+	isPdf := ext == "pdf"
+	if !isWord && !isPdf {
+		writeJSON(w, 415, resp(1001, "该文件类型不支持原始 PDF 预览", "", "", nil))
+		return
+	}
+
+	// 拉取原始文件字节：本机直读，远端经 runner file-download。
+	var fileBuf []byte
+	if session.RunnerID != "" && h.queue.Dispatcher() != nil {
+		fileBuf = h.downloadFromRunner(session, relPath)
+		if fileBuf == nil {
+			writeJSON(w, 502, resp(1001, "从 runner 下载文件失败", "", "", nil))
+			return
+		}
+	} else {
+		workDir := h.sessionWorkDir(session)
+		fullPath, ok := h.safeWorkPath(workDir, relPath)
+		if !ok {
+			writeJSON(w, 403, resp(1001, "路径非法", "", "", nil))
+			return
+		}
+		info, err := os.Lstat(fullPath)
+		if err != nil || info.IsDir() {
+			writeJSON(w, 404, resp(1001, "文件不存在", "", "", nil))
+			return
+		}
+		if info.Size() > 20*1024*1024 {
+			writeJSON(w, 413, resp(1001, "文件过大，请使用下载", "", "", nil))
+			return
+		}
+		fileBuf, err = os.ReadFile(fullPath)
+		if err != nil {
+			writeJSON(w, 415, resp(1001, "无法读取文件", "", "", nil))
+			return
+		}
+	}
+
+	// Word 文档 → 转 PDF；原生 PDF 直接下发。
+	pdfBuf := fileBuf
+	engine := "direct"
+	if isWord {
+		docUtilURL, ok := h.store.GetConfigPlain("doc.doc_util_url")
+		if !ok || docUtilURL == "" {
+			writeJSON(w, 400, resp(1001, "未配置 doc.doc_util_url，无法在线预览 Word 文档", "", "", nil))
+			return
+		}
+		var err error
+		pdfBuf, err = convertViaDocUtil(fileBuf, base, docUtilURL, "/convert/pdf", "application/pdf")
+		if err != nil {
+			writeJSON(w, 502, resp(1001, "预览失败: "+err.Error(), "", "", nil))
+			return
+		}
+		engine = "libreoffice"
+	}
+
+	slog.Info("file_preview_engine", "engine", engine, "session_id", sessionID, "path", relPath, "src_size", len(fileBuf), "pdf_size", len(pdfBuf))
+
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", `inline; filename*=UTF-8''`+url.PathEscape(strings.TrimSuffix(base, filepath.Ext(base))+".pdf"))
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(pdfBuf)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdfBuf)
+}
+
+// downloadFromRunner 从持有该 session 的 runner 下载文件原始字节（不走 JSON 解析）。
+func (h *AdminHandler) downloadFromRunner(session *store.Session, relPath string) []byte {
+	d := h.queue.Dispatcher()
+	if d == nil {
+		return nil
+	}
+	runner := d.GetRunnerByID(session.RunnerID)
+	if runner == nil || runner.Status != "up" {
+		return nil
+	}
+	code, body, err := d.ProxyGet(runner.Addr, "/session/"+url.PathEscape(session.SessionID)+"/file-download?path="+url.QueryEscape(relPath))
+	if err != nil || code != http.StatusOK {
+		return nil
+	}
+	return body
+}
+
+// convertViaDocUtil 调 doc-util 的 multipart 文件转换接口，返回二进制结果字节。
+func convertViaDocUtil(fileBuf []byte, filename, docUtilURL, convertPath, acceptType string) ([]byte, error) {
+	target, err := url.Parse(strings.TrimRight(docUtilURL, "/") + convertPath)
+	if err != nil {
+		return nil, fmt.Errorf("doc-util 地址非法: %w", err)
+	}
+
+	// 构造 multipart/form-data
+	boundary := "----DocUtilBoundary" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	header := []byte("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"" + filename + "\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+	footer := []byte("\r\n--" + boundary + "--\r\n")
+	body := append(append(header, fileBuf...), footer...)
+
+	req, err := http.NewRequest(http.MethodPost, target.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	req.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	req.Header.Set("Accept", acceptType)
+
+	// doc-util 使用自签名 HTTPS 证书，禁用证书校验（与 Agent 侧 curl -k 一致）。
+	client := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}},
+		Timeout:   60 * time.Second,
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg := string(data)
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		return nil, fmt.Errorf("doc-util 返回 %d: %s", resp.StatusCode, msg)
+	}
+	return data, nil
 }
 
 // safeWorkPath 校验相对路径并拼接为工作目录下的绝对路径，防止路径穿越。

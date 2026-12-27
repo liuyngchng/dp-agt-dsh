@@ -1206,15 +1206,23 @@ function renderTasksPage(list) {
             : `<button class="cfg-btn-sm cfg-btn-icon" disabled title="${hasSession ? '会话已关闭' : '无会话记录'}"><i class="fas fa-comments"></i></button>`;
         const canStop = _isAdmin && (t.status === 'pending' || t.status === 'processing');
         const stopBtn = canStop
-            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-danger" onclick="event.stopPropagation();stopTask('${taskId}', '${escHtml(t.status || '')}')" title="停止任务" style="margin-left:4px;"><i class="fas fa-stop"></i></button>`
+            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-danger" onclick="event.stopPropagation();stopTask('${taskId}', '${escHtml(t.status || '')}')" title="停止任务"><i class="fas fa-stop"></i></button>`
+            : '';
+        // 重跑按钮：仅管理员可见，仅已完成/失败/取消的任务可重跑（运行中/排队中不允许）
+        const canRerun = _isAdmin && t.status !== 'pending' && t.status !== 'processing';
+        const rerunBtn = canRerun
+            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();rerunTask('${taskId}', '${escHtml(t.path || '')}')" title="重跑任务"><i class="fas fa-redo"></i></button>`
             : '';
         // 工作目录：仅管理员可见（同 stopBtn），只要有 session_id 就能看，不受会话是否关闭限制（文件保留到 retention 清理）
         const filesBtn = (_isAdmin && hasSession)
-            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(t.session_id)}', '${escHtml(t.session_id)}')" title="工作目录" style="margin-left:4px;"><i class="fas fa-folder-open"></i></button>`
+            ? `<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="event.stopPropagation();openSessionFiles('${escHtml(t.session_id)}', '${escHtml(t.session_id)}')" title="工作目录"><i class="fas fa-folder-open"></i></button>`
             : '';
+        // 完成时间列：仅显示时间（按钮放在扩展行，左对齐到本列）
         const titleCell = showTitle
             ? `<td class="col-title"><span title="${escHtml(title)}" onclick="toggleRowDetail('${rid}')" style="cursor:pointer;color:#4b6cb7;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:4px;">${titleDisplay}</span></td>`
             : '';
+        // 扩展行：前面信息列合并，操作按钮跨「完成时间」+「跟踪」两列均匀分布
+        const infoCols = showTitle ? 4 : 3;
         return `<tr class="main-row">
             <td class="col-seq">${no}</td>
             ${titleCell}
@@ -1226,12 +1234,18 @@ function renderTasksPage(list) {
         </tr>
         <tr class="row-detail" id="${rid}" style="display:none;">
             <td class="col-seq"></td>
-            <td colspan="${colCount - 1}" style="padding:4px 12px 8px;font-size:0.82rem;color:#555;user-select:text;">
+            <td colspan="${infoCols}" style="padding:4px 12px 8px;font-size:0.82rem;color:#555;user-select:text;">
                 <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
                     <span><span class="audit-info-label">Task ID:</span> ${taskId}</span>
                     <span><span class="audit-info-label">创建时间:</span> ${fmtTs(t.created_at)}</span>
                     <span><span class="audit-info-label">执行节点:</span> ${escHtml(t.runner_name || '本机')}</span>
-                    <span style="margin-left:auto;">${stopBtn}${filesBtn}</span>
+                </div>
+            </td>
+            <td colspan="2" style="padding:4px 12px 8px;">
+                <div style="display:grid;grid-template-columns:1fr 1fr 1fr;align-items:center;">
+                    <span style="justify-self:start;">${stopBtn}</span>
+                    <span style="justify-self:center;">${rerunBtn}</span>
+                    <span style="justify-self:end;">${filesBtn}</span>
                 </div>
             </td>
         </tr>`;
@@ -1259,6 +1273,45 @@ async function stopTask(taskId, status) {
         const json = await res.json();
         if (json.code !== 0) return toast(json.message || '操作失败', 'error');
         toast(json.message || '已提交', 'success');
+        loadTasks(_tasksPage);
+    } catch (e) {
+        toast('请求失败: ' + (e.message || e), 'error');
+    }
+}
+
+async function rerunTask(taskId, path) {
+    window._rerunTaskId = taskId;
+    document.getElementById('rerunPath').textContent = path || '-';
+    const name = _ifaceNameMap[path] || '';
+    document.getElementById('rerunName').textContent = name ? '[' + name + ']' : '';
+    const radios = document.getElementsByName('rerunSessionMode');
+    for (const r of radios) {
+        if (r.value === 'new') r.checked = true;
+    }
+    document.getElementById('rerunModal').classList.add('show');
+}
+
+function closeRerunModal() {
+    document.getElementById('rerunModal').classList.remove('show');
+}
+
+async function confirmRerunTask() {
+    const taskId = window._rerunTaskId;
+    if (!taskId) return toast('缺少任务 ID', 'error');
+    const reuseSession = (document.querySelector('input[name="rerunSessionMode"]:checked')?.value === 'reuse');
+    try {
+        const res = await fetch(API + '/tasks/' + encodeURIComponent(taskId) + '/rerun', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reuse_session: reuseSession }),
+        });
+        const json = await res.json();
+        if (json.code !== 0) {
+            toast(json.message || '重跑失败', 'error');
+            return;
+        }
+        closeRerunModal();
+        toast('重跑已提交，新任务 ID：' + (json.task_id || '-'), 'success');
         loadTasks(_tasksPage);
     } catch (e) {
         toast('请求失败: ' + (e.message || e), 'error');
@@ -2695,8 +2748,9 @@ function renderSessionFileTree(node, prefix) {
     });
     node.files.slice().sort((a, b) => a.name.localeCompare(b.name)).forEach((f) => {
         const icon = fileIconForName(f.name);
-        const isMd = f.name.toLowerCase().endsWith('.md');
-        const previewBtn = isMd
+        const ext = f.name.split('.').pop().toLowerCase();
+        const previewable = ['md', 'txt', 'json', 'yml', 'yaml', 'log', 'csv', 'tsv', 'html', 'htm', 'xml', 'js', 'ts', 'jsx', 'tsx', 'css', 'scss', 'less', 'sh', 'bat', 'py', 'java', 'c', 'cpp', 'h', 'go', 'rs', 'sql', 'toml', 'ini', 'env', 'conf', 'properties', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'pdf', 'doc', 'docx'].includes(ext);
+        const previewBtn = previewable
             ? '<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="previewSessionFile(\'' + escJs(f.relPath) + '\')" title="预览" style="flex-shrink:0;"><i class="fas fa-eye"></i></button>'
             : '<button class="cfg-btn-sm cfg-btn-icon" style="visibility:hidden;flex-shrink:0;pointer-events:none;" tabindex="-1"><i class="fas fa-eye"></i></button>';
         html +=
@@ -2747,6 +2801,96 @@ function closeSessionFiles() {
     _sessionFilesLinkid = '';
 }
 
+// PDF.js 渲染状态（自定义 PDF 查看器，替代浏览器原生 iframe 工具栏）
+let _pdfjs = null;          // pdfjs 模块（懒加载）
+let _pdfDoc = null;         // 当前 PDF 文档
+let _pdfPage = 1;           // 当前页码
+let _pdfScale = 1.0;        // 当前缩放比例
+let _pdfRenderTask = null;   // 进行中的渲染任务（快速切页时取消）
+let _previewSeq = 0;        // 预览请求序号：每次打开预览自增，旧请求的异步回调据此判断是否已过期
+
+// 懒加载 pdf.js 模块（避免每个非 PDF 预览都加载 2MB 资源）
+async function _loadPdfjs() {
+    if (_pdfjs) return _pdfjs;
+    const mod = await import('/static/lib/pdfjs/pdf.min.mjs');
+    mod.GlobalWorkerOptions.workerSrc = '/static/lib/pdfjs/pdf.worker.min.mjs';
+    _pdfjs = mod;
+    return _pdfjs;
+}
+
+// 渲染指定页码到 canvas
+async function _renderPdfPage(num) {
+    if (!_pdfDoc) return;
+    if (_pdfRenderTask) { _pdfRenderTask.cancel(); _pdfRenderTask = null; }
+    const page = await _pdfDoc.getPage(num);
+    const canvas = document.getElementById('pdfCanvas');
+    const wrap = document.getElementById('pdfCanvasWrap');
+    if (!canvas || !wrap) return;
+    const viewport = page.getViewport({ scale: _pdfScale });
+    // 设备像素比缩放，保证高分屏清晰
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(viewport.width * dpr);
+    canvas.height = Math.floor(viewport.height * dpr);
+    canvas.style.width = Math.floor(viewport.width) + 'px';
+    canvas.style.height = Math.floor(viewport.height) + 'px';
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    _pdfRenderTask = page.render({ canvasContext: ctx, viewport });
+    await _pdfRenderTask.promise;
+    _pdfRenderTask = null;
+    _pdfPage = num;
+    document.getElementById('pdfPageInfo').textContent = num + ' / ' + _pdfDoc.numPages;
+}
+
+// 从后端拉取 PDF 二进制并用 pdf.js 渲染
+async function _renderPdfFromUrl(url, seq) {
+    const pdfjs = await _loadPdfjs();
+    if (seq !== _previewSeq) return; // 已被新预览替代
+    const resp = await fetch(url);
+    if (seq !== _previewSeq) return;
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const buf = await resp.arrayBuffer();
+    if (seq !== _previewSeq) return;
+    _pdfDoc = await pdfjs.getDocument({ data: buf }).promise;
+    if (seq !== _previewSeq) return;
+    _pdfPage = 1;
+    _pdfScale = 1.0;
+    document.getElementById('pdfZoomLabel').textContent = '100%';
+    await _renderPdfPage(1);
+    const loadingEl = document.getElementById('sessionFilePreviewLoading');
+    if (loadingEl) loadingEl.style.display = 'none';
+    document.getElementById('sessionFilePreviewPdf').style.display = 'flex';
+}
+
+// 释放 PDF 资源（切换/关闭预览时调用）
+function _resetPdfViewer() {
+    if (_pdfRenderTask) { _pdfRenderTask.cancel(); _pdfRenderTask = null; }
+    if (_pdfDoc) { _pdfDoc.destroy(); _pdfDoc = null; }
+    _pdfPage = 1;
+    _pdfScale = 1.0;
+    const canvas = document.getElementById('pdfCanvas');
+    if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+        canvas.width = 0; canvas.height = 0;
+    }
+}
+
+// 绑定 PDF 工具栏事件（页面加载时调用一次）
+function _bindPdfToolbar() {
+    const prev = document.getElementById('pdfPrev');
+    const next = document.getElementById('pdfNext');
+    const zin = document.getElementById('pdfZoomIn');
+    const zout = document.getElementById('pdfZoomOut');
+    if (prev && !prev._bound) {
+        prev._bound = true;
+        prev.addEventListener('click', () => { if (_pdfDoc && _pdfPage > 1) _renderPdfPage(_pdfPage - 1); });
+        next.addEventListener('click', () => { if (_pdfDoc && _pdfPage < _pdfDoc.numPages) _renderPdfPage(_pdfPage + 1); });
+        zin.addEventListener('click', () => { if (!_pdfDoc) return; _pdfScale = Math.min(3.0, _pdfScale + 0.25); document.getElementById('pdfZoomLabel').textContent = Math.round(_pdfScale * 100) + '%'; _renderPdfPage(_pdfPage); });
+        zout.addEventListener('click', () => { if (!_pdfDoc) return; _pdfScale = Math.max(0.25, _pdfScale - 0.25); document.getElementById('pdfZoomLabel').textContent = Math.round(_pdfScale * 100) + '%'; _renderPdfPage(_pdfPage); });
+    }
+}
+
 async function previewSessionFile(relPath) {
     if (!_sessionFilesSessionId) return;
     document.getElementById('sessionFilePreviewTitle').innerHTML = '<i class="fas fa-file-alt"></i> ' + escHtml(relPath);
@@ -2755,18 +2899,44 @@ async function previewSessionFile(relPath) {
     const renderEl = document.getElementById('sessionFilePreviewRender');
     const layoutEl = document.getElementById('sessionFilePreviewMdLayout');
     const imageEl = document.getElementById('sessionFilePreviewImage');
+    const pdfEl = document.getElementById('sessionFilePreviewPdf');
     const loadingEl = document.getElementById('sessionFilePreviewLoading');
     const modeBtn = document.getElementById('sessionFilePreviewModeBtn');
     const closeBtn = document.getElementById('sessionFilePreviewCloseBtn');
     const modalLg = document.querySelector('#sessionFilePreviewModal .modal-lg');
     if (modalLg) modalLg.classList.remove('narrow');
     if (closeBtn) closeBtn.style.marginLeft = '';
+    _previewSeq++;
+    const seq = _previewSeq;
     contentEl.style.display = 'none';
     if (layoutEl) layoutEl.style.display = 'none';
     renderEl.style.display = 'none';
     if (imageEl) imageEl.style.display = 'none';
+    if (pdfEl) pdfEl.style.display = 'none';
+    _resetPdfViewer();
     if (modeBtn) modeBtn.style.display = 'none';
+    // 绑定 PDF 工具栏事件（仅首次）
+    _bindPdfToolbar();
     if (loadingEl) loadingEl.style.display = 'block';
+
+    // PDF / Word（doc/docx）：后端 file-raw 直接返回 PDF 二进制，用 pdf.js 自定义渲染，
+    // 去掉浏览器原生 viewer 的打印/下载工具栏。
+    const _ext = relPath.slice(relPath.lastIndexOf('.') + 1).toLowerCase();
+    if (_ext === 'pdf' || _ext === 'doc' || _ext === 'docx') {
+        contentEl.style.display = 'none';
+        if (modeBtn) modeBtn.style.display = 'none';
+        const rawUrl = API + '/sessions/' + encodeURIComponent(_sessionFilesSessionId) + '/file-raw?path=' + encodeURIComponent(relPath);
+        try {
+            await _renderPdfFromUrl(rawUrl, seq);
+        } catch (e) {
+            if (seq !== _previewSeq) return;
+            if (loadingEl) loadingEl.style.display = 'none';
+            if (modeBtn) modeBtn.style.display = '';
+            bindMdMode({ contentId: 'sessionFilePreviewContent', renderId: 'sessionFilePreviewRender', tocId: 'sessionFilePreviewToc', btnId: 'sessionFilePreviewModeBtn', raw: '预览失败: ' + e.message });
+        }
+        return;
+    }
+
     try {
         const r = await fetch(API + '/sessions/' + encodeURIComponent(_sessionFilesSessionId) + '/file-content?path=' + encodeURIComponent(relPath));
         const j = await r.json();
@@ -2795,6 +2965,8 @@ async function previewSessionFile(relPath) {
 }
 
 function closeSessionFilePreview() {
+    _previewSeq++; // 使进行中的预览异步回调作废
+    _resetPdfViewer();
     document.getElementById('sessionFilePreviewModal').classList.remove('show');
 }
 
