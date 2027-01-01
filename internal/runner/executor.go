@@ -126,6 +126,17 @@ func (e *Executor) Run(ctx context.Context, req RunRequest, emit func(RunFrame) 
 		return nil, fmt.Errorf("mkdir workdir: %w", err)
 	}
 
+	// 任务彻底结束（正常/异常/取消/超时都汇聚到这里）后清理本任务隔离的临时目录
+	// workDir/tmp。这里注册在 cli.Close 之前，使清理在 cli.Close（先杀子进程树）之后执行。
+	defer func() {
+		tmpDir := filepath.Join(workDir, "tmp")
+		if st, err := os.Stat(tmpDir); err == nil && st.IsDir() {
+			if err := os.RemoveAll(tmpDir); err != nil {
+				slog.Warn("runner_cleanup_tmp_error", "task", req.TaskID, "session", req.SessionID, "err", err)
+			}
+		}
+	}()
+
 	// 写 CLAUDE.md（仅在文件缺失时，等价于现有 BuildTaskDir 的 resume 语义；
 	// 控制面总是下发内容，runner 据此在 workdir 丢失重建时也能补齐）。
 	if req.ClaudeMd != "" {

@@ -57,6 +57,8 @@ type SysConfig struct {
 	SessionMaxAgeDays int `yaml:"session_max_age_days"`
 	// 会话闲置（自最后活动 updated_ts 起算）超过该天数后自动关闭，不再可 resume。
 	SessionIdleDays int `yaml:"session_idle_days"`
+	// 数据共享（agent-store.db）条目滚动过期天数。
+	AgentStoreRetentionDays int `yaml:"agent_store_retention_days"`
 	// SDK 硬超时后，再等这么久仍未结束，看门狗强制杀进程树并落库 failed。
 	WatchdogGraceMs int `yaml:"watchdog_grace_ms"`
 	// 按天滚动日志保留数量（.log，不含 .gz）
@@ -134,6 +136,7 @@ func Load(dataDir string) (*Config, error) {
 	cfg.Sys.SessionMaxResume = intMap(raw, "sys.session_max_resume", 10)
 	cfg.Sys.SessionMaxAgeDays = intMap(raw, "sys.session_max_age_days", 7)
 	cfg.Sys.SessionIdleDays = intMap(raw, "sys.session_idle_days", 7)
+	cfg.Sys.AgentStoreRetentionDays = intMap(raw, "sys.agent_store_retention_days", 7)
 	cfg.Sys.WatchdogGraceMs = intMap(raw, "sys.watchdog_grace_ms", 60000)
 	cfg.Sys.LogRolledCount = intMap(raw, "sys.log_rolled_count", 30)
 	cfg.Sys.LogGzCount = intMap(raw, "sys.log_gz_count", 60)
@@ -177,6 +180,11 @@ func Load(dataDir string) (*Config, error) {
 	if v := os.Getenv("SESSION_IDLE_DAYS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			cfg.Sys.SessionIdleDays = n
+		}
+	}
+	if v := os.Getenv("AGENT_STORE_RETENTION_DAYS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Sys.AgentStoreRetentionDays = n
 		}
 	}
 	if v := os.Getenv("WATCHDOG_GRACE_MS"); v != "" {

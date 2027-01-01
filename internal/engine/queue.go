@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -29,6 +30,32 @@ import (
 // 会话复用以 session_key（管理员配置字段）为键：同一 session_key 内任务串行执行
 // 保护 resume 不冲突；session_key 为空（不复用）的任务完全并发，仅受全局并发限制。
 // ═══════════════════════════════════════════════════════════════════════════
+
+// 任务最大执行时长（墙钟）的钳制范围与默认值（对齐 dp-agt）：
+// 最小 10 分钟（防止误配导致频繁误杀），最大 60 分钟（防止长时间占资源），默认 30 分钟。
+const (
+	TaskMaxDurationMinMs     = 10 * 60 * 1000
+	TaskMaxDurationMaxMs     = 60 * 60 * 1000
+	TaskMaxDurationDefaultMs = 30 * 60 * 1000
+)
+
+// effectiveTaskMaxDurationMs 返回当前生效的任务最大执行时长（毫秒）。
+// 优先 DB config sys.task_max_duration_ms，其次默认值；取值钳制在 [min, max]。
+func (q *Queue) effectiveTaskMaxDurationMs() int {
+	stored := q.store.GetConfig("sys.task_max_duration_ms")
+	if stored != "" {
+		if n, err := strconv.Atoi(stored); err == nil {
+			if n < TaskMaxDurationMinMs {
+				return TaskMaxDurationMinMs
+			}
+			if n > TaskMaxDurationMaxMs {
+				return TaskMaxDurationMaxMs
+			}
+			return n
+		}
+	}
+	return TaskMaxDurationDefaultMs
+}
 
 // Queue 异步任务队列
 type Queue struct {
@@ -54,6 +81,10 @@ type Queue struct {
 	// cancelled，HasActiveBySessionKey 会放行同分组的新任务，而旧 session 尚未释放。
 	cancelRequested sync.Map
 
+	// cancelSources 记录 task_id → 取消来源（admin/api/session_delete/...），
+	// 供 processItem / processItemRemote 落库 error_message 时读取。
+	cancelSources sync.Map
+
 	// dispatcher 控制面侧 runner 调度器（本系统统一走 control + runner，必须配置）。
 	dispatcher *runner.Dispatcher
 
@@ -69,6 +100,42 @@ type QueueItem struct {
 	BodyJSON   string // 入站原始 JSON（保留 key 顺序，供 {{request.body}} 渲染用）
 	SessionKey string // 会话分组键值（提取自请求体）；空 = 不复用，每次新建
 	Title      string // 入队时按 display_field 提取的标题快照
+	SessionID  string // 本次任务使用的稳定 session_id（workdir 命名用）
+	// CancelSource 任务被取消的来源（admin / api / session_delete / session_id_delete），
+	// 用于落库 error_message 与日志溯源。
+	CancelSource string
+}
+
+// 取消来源常量（与 dp-agt CancelSource 对齐）。
+const (
+	CancelSourceAdmin           = "admin"
+	CancelSourceAPI             = "api"
+	CancelSourceSessionDelete   = "session_delete"
+	CancelSourceSessionIDDelete = "session_id_delete"
+)
+
+// cancelErrorMessage 把取消来源映射为落库的中文 error_message。
+func cancelErrorMessage(source string) string {
+	switch source {
+	case CancelSourceAdmin:
+		return "任务已被管理员取消"
+	case CancelSourceAPI:
+		return "任务已被外部接口取消"
+	case CancelSourceSessionDelete, CancelSourceSessionIDDelete:
+		return "关联会话已被删除，任务已取消"
+	default:
+		return "任务已被取消"
+	}
+}
+
+// CancelSourceAdminMsg 对外暴露管理员取消的中文 error_message（gateway 直接落库用）。
+func CancelSourceAdminMsg() string {
+	return cancelErrorMessage(CancelSourceAdmin)
+}
+
+// CancelSourceAPIMsg 对外暴露外部接口取消的中文 error_message。
+func CancelSourceAPIMsg() string {
+	return cancelErrorMessage(CancelSourceAPI)
 }
 
 func NewQueue(cfg *config.Config, s *store.Store) *Queue {
@@ -392,13 +459,17 @@ func (q *Queue) processItem(item *QueueItem) {
 
 	// 覆盖 inflight 窗口：任务从 pending 弹出后、注册 runningSessions 前被取消。
 	if v, ok := q.inflight.Load(taskID); ok && v == true {
+		src := item.CancelSource
+		if src == "" {
+			src = q.cancelSourceFor(taskID)
+		}
 		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
 			"status":        string(store.StatusCancelled),
-			"error_message": "任务已被管理员取消",
+			"error_message": cancelErrorMessage(src),
 			"finished_at":   store.TimeNowFmt(),
 			"finished_ts":   store.TimeNowMs(),
 		})
-		slog.Info("task cancelled in inflight window", "task", taskID, "link", linkID)
+		slog.Info("task cancelled in inflight window", "task", taskID, "link", linkID, "source", src)
 		return
 	}
 
@@ -419,7 +490,7 @@ func (q *Queue) processItem(item *QueueItem) {
 	}
 
 	// 渲染
-	rendered := RenderPromptWithRawBody(template, item.Body, item.BodyJSON, taskID)
+	rendered := RenderPromptWithRawBodyAndPath(template, item.Body, item.BodyJSON, item.Path, taskID)
 	_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{"prompt": rendered})
 
 	// 查 session（复用上限：超过次数/天数则关闭旧会话，本次降级为新建）
@@ -489,6 +560,7 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 	q.runningSessions.Store(taskID, sessionID)
 	defer q.runningSessions.Delete(taskID)
 	defer q.cancelRequested.Delete(taskID)
+	defer q.cancelSources.Delete(taskID)
 	q.runningRemote.Store(taskID, selected.Addr)
 	defer q.runningRemote.Delete(taskID)
 
@@ -536,6 +608,17 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 	timeoutFired := false
 	resetTimeout()
 
+	// 最大墙钟时长：任务自进入 processing 起，超过该上限即强制中断（与滑动超时独立）。
+	// 即使任务持续有消息（滑动超时一直续期），超过该上限也一律中断，防止「假活」或死循环。
+	wallClockMaxMs := q.effectiveTaskMaxDurationMs()
+	wallClockFired := false
+	var wallClockTimer *time.Timer
+	var wallClockCh <-chan time.Time
+	if wallClockMaxMs > 0 {
+		wallClockTimer = time.NewTimer(time.Duration(wallClockMaxMs) * time.Millisecond)
+		wallClockCh = wallClockTimer.C
+	}
+
 	done := make(chan struct{})
 	abort := q.dispatcher.StreamRun(selected.Addr, req, func(frame runner.RunFrame) {
 		resetTimeout()
@@ -575,7 +658,7 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 		close(done)
 	})
 
-	// 等待收尾；同时监听取消请求与滑动超时。
+	// 等待收尾；同时监听取消请求、滑动超时与最大墙钟时长。
 	select {
 	case <-done:
 	case <-q.cancelNotify(taskID):
@@ -586,9 +669,17 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 		slog.Warn("task_sdk_timeout_force_abort", "task", taskID, "link", linkID, "timeout_ms", q.cfg.LLM.TimeoutMs)
 		abort()
 		<-done
+	case <-wallClockCh:
+		wallClockFired = true
+		slog.Warn("task_max_duration_force_abort", "task", taskID, "link", linkID, "max_ms", wallClockMaxMs)
+		abort()
+		<-done
 	}
 	if timeoutTimer != nil {
 		timeoutTimer.Stop()
+	}
+	if wallClockTimer != nil {
+		wallClockTimer.Stop()
 	}
 
 	// 落库收尾。
@@ -597,15 +688,34 @@ func (q *Queue) processItemRemote(item *QueueItem, linkID, sessionID, resumeID, 
 
 	// 取消优先级最高。
 	if _, ok := q.cancelRequested.Load(taskID); ok {
+		src := item.CancelSource
+		if src == "" {
+			src = q.cancelSourceFor(taskID)
+		}
 		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
 			"status":        string(store.StatusCancelled),
 			"session_id":    sessionID,
-			"error_message": "任务已被管理员停止",
+			"error_message": cancelErrorMessage(src),
 			"finished_at":   store.TimeNowFmt(),
 			"finished_ts":   store.TimeNowMs(),
 		})
 		PublishStream(sessionID, harness.Notification{Method: "end"})
-		slog.Info("task cancelled", "task", taskID, "link", linkID)
+		slog.Info("task cancelled", "task", taskID, "link", linkID, "source", src)
+		return
+	}
+
+	// 最大墙钟时长：强制中断，记为 failed（优先级低于手动取消）。
+	if wallClockFired {
+		_ = q.store.UpdateTaskResult(taskID, map[string]interface{}{
+			"status":        string(store.StatusFailed),
+			"session_id":    sessionID,
+			"sdk_output":    "",
+			"error_message": fmt.Sprintf("任务执行超过最大时长（%dms），已强制取消", wallClockMaxMs),
+			"finished_at":   store.TimeNowFmt(),
+			"finished_ts":   store.TimeNowMs(),
+		})
+		PublishStream(sessionID, harness.Notification{Method: "end"})
+		slog.Error("task_max_duration_failed", "task", taskID, "link", linkID, "max_ms", wallClockMaxMs)
 		return
 	}
 
@@ -817,12 +927,20 @@ func (q *Queue) GetPendingCount() int {
 }
 
 // CancelTask 取消一个任务（支持 pending、inflight 过渡期和 processing）。
-func (q *Queue) CancelTask(taskID string) string {
+// source 标记取消来源（admin / api / session_delete / session_id_delete），
+// 最终写入 task_logs.error_message 便于溯源。
+func (q *Queue) CancelTask(taskID string, source ...string) string {
+	src := CancelSourceAdmin
+	if len(source) > 0 && source[0] != "" {
+		src = source[0]
+	}
+
 	// 1) 处理中的任务：置取消标记并中断 SDK（远端走 runner /cancel）。
 	// 不立即写 DB 为 cancelled——那样会在 ds.Run 尚未返回、session 尚未释放前就
 	// 让同 session_key 的新任务进入执行，造成重叠。真正的 cancelled 落库
 	// 在 processItem 里 ds.Run 返回后完成。
 	if _, ok := q.runningSessions.Load(taskID); ok {
+		q.cancelSources.Store(taskID, src)
 		q.cancelRequested.Store(taskID, true)
 		// 远端派发中：调 runner /cancel。
 		if addr, ok := q.runningRemote.Load(taskID); ok {
@@ -831,13 +949,13 @@ func (q *Queue) CancelTask(taskID string) string {
 					slog.Warn("cancel remote task failed", "task", taskID, "runner", addr, "err", err)
 				}
 			}
-			return "processing"
 		}
 		return "processing"
 	}
 
 	// 2) inflight 过渡期：置取消标记，processItem 启动时会检查并直接标记 cancelled。
 	if _, ok := q.inflight.Load(taskID); ok {
+		q.cancelSources.Store(taskID, src)
 		q.inflight.Store(taskID, true)
 		return "pending"
 	}
@@ -847,9 +965,56 @@ func (q *Queue) CancelTask(taskID string) string {
 	defer q.mu.Unlock()
 	for i, it := range q.pending {
 		if it.TaskID == taskID {
+			it.CancelSource = src
+			q.cancelSources.Store(taskID, src)
 			q.pending = append(q.pending[:i], q.pending[i+1:]...)
 			return "pending"
 		}
 	}
 	return ""
+}
+
+// cancelSourceFor 返回某任务的取消来源（可能为空）。
+func (q *Queue) cancelSourceFor(taskID string) string {
+	if v, ok := q.cancelSources.Load(taskID); ok {
+		if s, _ := v.(string); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// CancelBySessionKeyInQueue 取消某 session_key 下所有还在内存队列中的任务（pending / 处理中）。
+// 管理员删除会话时使用：先中断队列中的任务，再删工作目录。
+func (q *Queue) CancelBySessionKeyInQueue(sessionKey string) int {
+	if sessionKey == "" {
+		return 0
+	}
+	count := 0
+	activeTasks, _ := q.store.ListActiveTasks()
+	for _, t := range activeTasks {
+		if t.SessionKey == sessionKey {
+			if q.CancelTask(t.TaskID, CancelSourceSessionDelete) != "" {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// CancelBySessionIDInQueue 取消某 session_id 下所有还在内存队列中的任务。
+func (q *Queue) CancelBySessionIDInQueue(sessionID string) int {
+	if sessionID == "" {
+		return 0
+	}
+	count := 0
+	activeTasks, _ := q.store.ListActiveTasks()
+	for _, t := range activeTasks {
+		if t.SessionID == sessionID {
+			if q.CancelTask(t.TaskID, CancelSourceSessionIDDelete) != "" {
+				count++
+			}
+		}
+	}
+	return count
 }

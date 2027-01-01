@@ -113,6 +113,8 @@ func (h *TasksHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.HandleCancel(w, r)
 	case method == "GET" && strings.HasPrefix(path, "/api/task/trace"):
 		h.HandleTrace(w, r)
+	case method == "GET" && strings.HasPrefix(path, "/api/task/status"):
+		h.HandleStatus(w, r)
 	case method == "GET" && strings.HasPrefix(path, "/api/task/stream"):
 		h.HandleStream(w, r)
 	case method == "GET" && strings.HasPrefix(path, "/api/task/log/"):
@@ -176,13 +178,13 @@ func (h *TasksHandler) HandleCancel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// pending → 从队列移除；processing → 中断 SDK 执行
-	switch h.queue.CancelTask(taskID) {
+	switch h.queue.CancelTask(taskID, engine.CancelSourceAPI) {
 	case "processing":
 		writeJSON(w, http.StatusOK, resp(0, "任务停止中", taskID, task.LinkID, nil))
 	case "pending":
 		_ = h.store.UpdateTaskResult(taskID, map[string]interface{}{
 			"status":        string(store.StatusCancelled),
-			"error_message": "任务已被管理员取消",
+			"error_message": engine.CancelSourceAPIMsg(),
 			"finished_at":   store.TimeNowFmt(),
 			"finished_ts":   store.TimeNowMs(),
 		})
@@ -213,6 +215,23 @@ func (h *TasksHandler) HandleTrace(w http.ResponseWriter, r *http.Request) {
 		"created_at":    task.CreatedAt,
 		"start_at":      task.StartAt,
 		"finished_at":   task.FinishedAt,
+	}))
+}
+
+// HandleStatus 仅查询任务状态（轻量，只返回 status）。
+func (h *TasksHandler) HandleStatus(w http.ResponseWriter, r *http.Request) {
+	taskID := r.URL.Query().Get("taskid")
+	if taskID == "" {
+		writeJSON(w, http.StatusBadRequest, resp(1001, "缺少 taskid 参数", "", "", nil))
+		return
+	}
+	task, _ := h.store.GetTaskLog(taskID)
+	if task == nil {
+		writeJSON(w, http.StatusNotFound, resp(1001, "任务不存在", "", "", nil))
+		return
+	}
+	writeJSON(w, http.StatusOK, resp(0, "success", taskID, task.LinkID, map[string]interface{}{
+		"status": string(task.Status),
 	}))
 }
 

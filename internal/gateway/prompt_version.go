@@ -70,7 +70,7 @@ func (h *AdminHandler) HandlePromptFile(w http.ResponseWriter, r *http.Request) 
 	}})
 }
 
-// HandlePromptFileSave 在线保存单个 .md（乐观锁 base_hash，force 强制覆盖）。
+// HandlePromptFileSave 在线保存单个 .md（新建或更新；乐观锁 base_hash，force 强制覆盖）。
 func (h *AdminHandler) HandlePromptFileSave(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		File     string `json:"file"`
@@ -91,19 +91,40 @@ func (h *AdminHandler) HandlePromptFileSave(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, resp(1001, "缺少 content", "", "", nil))
 		return
 	}
+
 	current, err := os.ReadFile(fullPath)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, resp(1001, "文件不存在", "", "", nil))
+	isNew := os.IsNotExist(err)
+	currentStr := ""
+	if err != nil && !isNew {
+		writeJSON(w, http.StatusInternalServerError, resp(5000, "读取文件失败: "+err.Error(), "", "", nil))
 		return
 	}
-	currentStr := string(current)
-	currentHash := contentHash(currentStr)
+	if !isNew {
+		currentStr = string(current)
+	}
 
-	if !body.Force && body.BaseHash != "" && body.BaseHash != currentHash {
-		writeJSON(w, http.StatusConflict, resp(1001, "文件已被他人修改，保存失败", "", "", map[string]interface{}{
-			"file": body.File, "content": currentStr, "hash": currentHash,
-		}))
+	// 已存在文件：必须带 base_hash（编辑流程）才能更新，避免「新建」静默覆盖
+	if !isNew && !body.Force && body.BaseHash == "" {
+		writeJSON(w, http.StatusBadRequest, resp(1001, "文件已存在: "+body.File, "", "", nil))
 		return
+	}
+	if !isNew && !body.Force && body.BaseHash != "" {
+		currentHash := contentHash(currentStr)
+		if body.BaseHash != currentHash {
+			writeJSON(w, http.StatusConflict, resp(1001, "文件已被他人修改，保存失败", "", "", map[string]interface{}{
+				"file": body.File, "content": currentStr, "hash": currentHash,
+			}))
+			return
+		}
+	}
+
+	// 新建文件：确保父目录存在
+	if isNew {
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+			slog.Error("prompt_file_mkdir_failed", "file", body.File, "err", err)
+			writeJSON(w, http.StatusInternalServerError, resp(1001, "无法创建目录，请检查服务端权限", "", "", nil))
+			return
+		}
 	}
 
 	if err := os.WriteFile(fullPath, []byte(body.Content), 0644); err != nil {
@@ -121,13 +142,19 @@ func (h *AdminHandler) HandlePromptFileSave(w http.ResponseWriter, r *http.Reque
 		username = u
 	}
 	ip := clientIP(r)
-	// 记录改动前/改动后快照（去重自动跳过一致版本）
-	_, _ = h.store.AddPromptVersion(store.PromptVersion{File: body.File, Content: currentStr, ContentHash: currentHash, Source: "edit", By: username, FromIP: ip}, false)
+	// 更新：记录改动前/改动后快照（去重自动跳过一致版本）；新建只记录「改动后」。
+	if !isNew {
+		_, _ = h.store.AddPromptVersion(store.PromptVersion{File: body.File, Content: currentStr, ContentHash: contentHash(currentStr), Source: "edit", By: username, FromIP: ip}, false)
+	}
 	_, _ = h.store.AddPromptVersion(store.PromptVersion{File: body.File, Content: body.Content, ContentHash: contentHash(body.Content), Source: "edit", By: username, FromIP: ip}, false)
 
-	slog.Info("prompt_file_updated", "file", body.File, "by", username, "from_ip", ip, "force", body.Force)
+	msg := "保存成功"
+	if isNew {
+		msg = "创建成功，下一个新任务生效"
+	}
+	slog.Info("prompt_file_saved", "file", body.File, "by", username, "from_ip", ip, "is_new", isNew, "force", body.Force)
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"code": 0, "message": "保存成功",
+		"code": 0, "message": msg,
 		"data": map[string]interface{}{"file": body.File, "hash": contentHash(body.Content)},
 	})
 }

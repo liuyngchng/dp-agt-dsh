@@ -47,6 +47,9 @@ sys:
   # 会话闲置（自最后活动 updated_ts 起算）超过该天数后自动关闭，不再可 resume
   session_idle_days: 7
 
+  # 数据共享（agent-store.db）条目滚动过期天数
+  agent_store_retention_days: 7
+
   # SDK 硬超时后，再等这么久仍未结束，看门狗强制中断并落库 failed
   watchdog_grace_ms: 60000
 

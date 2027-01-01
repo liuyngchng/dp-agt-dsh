@@ -151,3 +151,5 @@ curl -s -k --noproxy '*' -w'\n' -X POST "${DP_DOC_DOC_UTIL_URL}/convert/doc" \
       如必须用 `/tmp`，请在文件名中包含当前工作目录名（`$(basename "$PWD")`）以避免冲突。
 
 {{section:callback:callback.url}}
+
+{{section:agent-store:agent_store.api_token}}

@@ -15,7 +15,7 @@
 <div class="container">
     <header>
         <h1><i class="fas fa-robot"></i> <span id="sysNameHeader">AI 数字员工</span></h1>
-        <p>系统管理 &middot; 运行监控</p>
+        <p>系统管理 &middot; 运行状态</p>
         <div class="header-actions">
             <button class="header-btn" onclick="openChangePwd()"><i class="fas fa-key"></i> 修改密码</button>
             <button class="header-btn" onclick="doLogout()"><i class="fas fa-sign-out-alt"></i> 退出登录</button>
@@ -26,20 +26,20 @@
         <nav class="cfg-sidebar" id="cfgSidebar"></nav>
 
         <div class="cfg-content">
-            <!-- ========== 访问路径 ========== -->
+            <!-- ========== 服务目录 ========== -->
             <div class="cfg-section" id="section-paths">
-                <h2><i class="fas fa-list"></i> 访问路径</h2>
+                <h2><i class="fas fa-list"></i> 服务目录</h2>
                 <div class="table-scroll">
                     <table class="result-table">
-                        <thead><tr><th class="col-seq">序号</th><th class="col-func">功能</th><th>访问路径</th><th>更新时间</th><th class="col-action">预览</th></tr></thead>
+                        <thead><tr><th class="col-seq">序号</th><th class="col-func">服务项目</th><th>服务路径</th><th>更新时间</th><th class="col-action">预览</th></tr></thead>
                         <tbody id="ifacesTbody"><tr><td colspan="5" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                     </table>
                 </div>
             </div>
 
-            <!-- ========== 模板管理 ========== -->
+            <!-- ========== 岗位配置 ========== -->
             <div class="cfg-section" id="section-interfaces">
-                <h2><i class="fas fa-brain"></i> 模板管理</h2>
+                <h2><i class="fas fa-briefcase"></i> 岗位配置</h2>
                 <p>提示词统一存放在 <code>prompts/</code> 目录，通过文件包上传 / 下载离线编辑。配置项（接口地址、密钥等）通过 CSV 单向上传，加密存储。</p>
 
                 <!-- 横向子 tab -->
@@ -68,7 +68,7 @@
 
                 <!-- Tab 4：提示词配置 -->
                 <div class="sub-panel" id="sub-manage">
-                    <p style="color:#888;font-size:0.82rem;margin:0 0 12px;">文件包目录结构即访问路径。例如 <code>doc/start.md</code> → 访问路径 <code>doc/start</code>。新建 <code>hr/recruit.md</code> 即自动生成 <code>hr/recruit</code> 入口。<code>claude-md.md</code> 和 <code>sections/</code> 不作为访问路径。支持格式：<code>.tar</code> / <code>.tar.gz</code> / <code>.tgz</code> / <code>.zip</code></p>
+                    <p style="color:#888;font-size:0.82rem;margin:0 0 12px;">文件包目录结构即服务路径。例如 <code>doc/start.md</code> → 服务路径 <code>doc/start</code>。新建 <code>hr/recruit.md</code> 即自动生成 <code>hr/recruit</code> 入口。<code>claude-md.md</code> 和 <code>sections/</code> 不作为服务路径。支持格式：<code>.tar</code> / <code>.tar.gz</code> / <code>.tgz</code> / <code>.zip</code></p>
                     <div style="margin-bottom:12px;">
                         <button class="cfg-btn" onclick="downloadTar()"><i class="fas fa-download"></i> 下载当前文件包</button>
                         <span style="color:#888;font-size:0.82rem;margin-left:12px;">首次使用时内置默认模板，上传后下载即为上次上传的内容</span>
@@ -154,53 +154,131 @@
             <!-- ========== 记忆管理 ========== -->
             <div class="cfg-section" id="section-memory">
                 <h2><i class="fas fa-memory"></i> 记忆管理</h2>
-                <p>上传业务背景知识作为 Agent 的按需记忆。索引表会注入每个任务的提示词，量大将拖长上下文，请保持精简。单文件 ≤ 100KB，最多 20 个文件，总量 ≤ 2MB。文件存入 <code>data/memory/</code>，下一个新任务生效。支持 <code>.md</code> 单文件，<code>.xmind</code> 脑图（自动转 Markdown），或 <code>.tar.gz</code> / <code>.tgz</code> / <code>.zip</code> 批量包。</p>
-
-                <div style="display:flex;gap:12px;margin-bottom:16px;flex-wrap:wrap;">
-                    <button type="button" class="cfg-btn cfg-btn-reset" onclick="syncMemoryToRunners()"><i class="fas fa-sync-alt"></i> 同步到 Runner</button>
-                    <button type="button" class="cfg-btn cfg-btn-danger" onclick="clearAllMemories()"><i class="fas fa-trash-alt"></i> 清空全部</button>
-                    <span id="memorySyncResult" style="font-size:0.82rem;color:#888;align-self:center;"></span>
-                </div>
+                <p>上传业务背景知识作为 Agent 的按需记忆。索引表会注入每个任务的提示词，量大将拖长上下文，请保持精简。单文件 ≤ 100KB，最多 20 个文件，总量 ≤ 2MB。文件存入 <code>data/memory/</code>，下一个新任务生效。支持 <code>.md</code> 文本、<code>.db</code> SQLite 库、<code>.xmind</code> 脑图（自动转 Markdown），或 <code>.tar.gz</code> / <code>.tgz</code> / <code>.zip</code> 批量包。</p>
 
                 <!-- 横向子 tab -->
                 <div class="sub-tabs" style="display:flex;gap:8px;margin:20px 0 24px;border-bottom:2px solid #eef1f6;">
                     <button type="button" class="sub-tab active" data-subtab="list" onclick="switchMemoryTab('list')"><i class="fas fa-list"></i> 文件列表</button>
-                    <button type="button" class="sub-tab" data-subtab="upload" onclick="switchMemoryTab('upload')"><i class="fas fa-upload"></i> 文件上传</button>
+                    <button type="button" class="sub-tab" data-subtab="manage" onclick="switchMemoryTab('manage')"><i class="fas fa-cog"></i> 文件管理</button>
                 </div>
 
                 <!-- Tab 1：文件列表 -->
                 <div class="sub-panel active" id="sub-memory-list">
                     <div class="table-scroll">
                         <table class="result-table">
-                            <thead><tr><th class="col-seq">序号</th><th>文件名</th><th>标题</th><th>大小</th><th class="col-action">操作</th></tr></thead>
+                            <thead><tr><th class="col-seq">序号</th><th>文件名</th><th class="col-date">更新时间</th><th>大小</th><th class="col-action">操作</th></tr></thead>
                             <tbody id="memoryTbody"><tr><td colspan="5" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                         </table>
                     </div>
                 </div>
 
-                <!-- Tab 2：文件上传 -->
-                <div class="sub-panel" id="sub-memory-upload">
+                <!-- Tab 2：文件管理 -->
+                <div class="sub-panel" id="sub-memory-manage">
                     <div style="display:flex;align-items:center;gap:12px;max-width:640px;">
-                        <input type="file" id="memoryFileInput" accept=".md,.xmind,.tar,.tar.gz,.tgz,.zip" style="display:none;">
+                        <input type="file" id="memoryFileInput" accept=".md,.db,.xmind,.tar,.tar.gz,.tgz,.zip" style="display:none;">
                         <label for="memoryFileInput" class="file-btn"><i class="fas fa-folder-open"></i> 选择文件</label>
                         <span class="file-name" id="memoryFileName" style="flex:1;">未选择文件</span>
                         <button class="cfg-btn cfg-btn-save" onclick="uploadMemory()"><i class="fas fa-upload"></i> 上传</button>
+                        <button class="cfg-btn cfg-btn-save" onclick="openNewMemoryFile()"><i class="fas fa-plus"></i> 新建</button>
                     </div>
                     <div id="memoryResult" style="margin-top:12px;"></div>
+
+                    <div style="display:flex;align-items:center;gap:12px;margin-top:24px;padding-top:20px;border-top:1px solid #eef1f6;">
+                        <button class="cfg-btn cfg-btn-save" style="flex-shrink:0;" onclick="syncMemoryToRunners()"><i class="fas fa-sync-alt"></i> 同步</button>
+                        <button class="cfg-btn cfg-btn-warn" style="flex-shrink:0;" onclick="clearAllMemories()"><i class="fas fa-broom"></i> 清空</button>
+                        <span id="memorySyncResult" style="font-size:0.85rem;color:#888;flex:1;min-width:0;overflow-wrap:anywhere;">上传/删除后自动同步；新 session 生效。</span>
+                    </div>
+                    <p id="memorySummary" style="font-size:0.85rem;color:#888;margin-top:12px;">加载中…</p>
+                </div>
+
+                <!-- 记忆库 .db 只读浏览弹窗 -->
+                <div id="memoryDbModal" class="modal-overlay" onclick="if(event.target===this)closeMemoryDb()">
+                    <div class="modal-lg" style="display:flex;flex-direction:column;">
+                        <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                            <span id="memoryDbTitle" style="margin-right:auto;"><i class="fas fa-database"></i></span>
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closeMemoryDb()"><i class="fas fa-times"></i> 关闭</button>
+                        </h3>
+                        <div id="memoryDbToolbar" style="flex-shrink:0;margin-top:16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                            <label for="memoryDbTable" style="font-size:0.82rem;color:#666;">数据表：</label>
+                            <select id="memoryDbTable" onchange="loadMemoryDb(1)" style="padding:8px 12px;border:2px solid #e0e3e8;border-radius:8px;font-size:0.85rem;min-width:180px;"></select>
+                            <span id="memoryDbMeta" style="font-size:0.82rem;color:#888;"></span>
+                        </div>
+                        <div class="table-scroll" id="memoryDbScroll" style="flex:1;min-height:0;margin-top:16px;border:1px solid #e8eaed;border-radius:8px;overflow:auto;">
+                            <table class="result-table" id="memoryDbTableData" style="white-space:nowrap;">
+                                <thead id="memoryDbThead"></thead>
+                                <tbody id="memoryDbTbody"><tr><td style="text-align:center;color:#999;padding:24px;">加载中...</td></tr></tbody>
+                            </table>
+                        </div>
+                        <div id="memoryDbPager" style="flex-shrink:0;margin-top:12px;display:flex;align-items:center;justify-content:flex-end;gap:8px;"></div>
+                    </div>
+                </div>
+
+                <!-- 新建记忆文件弹窗 -->
+                <div id="newMemoryFileModal" class="modal-overlay" onclick="if(event.target===this)closeNewMemoryFile()">
+                    <div class="modal-sm">
+                        <h3><i class="fas fa-plus"></i> 新建记忆文件</h3>
+                        <div class="form-g">
+                            <label>文件名 <span style="color:#e53935;">*</span></label>
+                            <input type="text" id="newMemoryFilename" placeholder="如 business_rules.md" spellcheck="false">
+                            <div style="color:#888;font-size:0.78rem;margin-top:4px;">仅支持 <code>.md</code> 文本记忆，<code>.db</code> 二进制库请通过上传导入。</div>
+                        </div>
+                        <div class="modal-actions">
+                            <button type="button" class="cfg-btn cfg-btn-reset" onclick="closeNewMemoryFile()"><i class="fas fa-times"></i> 取消</button>
+                            <button type="button" class="cfg-btn cfg-btn-save" onclick="createMemoryFile()"><i class="fas fa-check"></i> 创建</button>
+                        </div>
+                    </div>
                 </div>
             </div>
 
-            <!-- ========== 操作模拟 ========== -->
+            <!-- ========== 数据共享 ========== -->
+            <div class="cfg-section" id="section-agent-store">
+                <h2><i class="fas fa-share-nodes"></i> 数据共享</h2>
+                <p>Agent 跨任务的数据交接区：任务 A 通过提示词把结论写入 <code>ns/key</code>，另一个无关联的后续任务按相同 <code>ns</code> 与 <code>key</code> 取出。数据存于 <code>data/agent-store.db</code>，写入/更新后 <span id="agentStoreRetentionDays">7</span> 天内可用，超期自动清理。此处仅管理员查看，Agent 实际通过接口读写。</p>
+
+                <!-- 横向子 tab -->
+                <div class="sub-tabs" style="display:flex;gap:8px;margin:20px 0 24px;border-bottom:2px solid #eef1f6;">
+                    <button type="button" class="sub-tab active" data-subtab="browse" onclick="switchAgentStoreTab('browse')"><i class="fas fa-table"></i> 数据浏览</button>
+                    <button type="button" class="sub-tab" data-subtab="help" onclick="switchAgentStoreTab('help')"><i class="fas fa-book"></i> 使用说明</button>
+                </div>
+
+                <!-- Tab 1：数据浏览 -->
+                <div class="sub-panel active" id="sub-agentstore-browse">
+                    <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap;">
+                        <label for="agentStoreNs" style="font-size:0.85rem;color:#555;">命名空间（ns）：</label>
+                        <select id="agentStoreNs" onchange="loadAgentStore(1)" style="padding:8px 12px;border:2px solid #e0e3e8;border-radius:8px;font-size:0.85rem;min-width:220px;">
+                            <option value="">全部</option>
+                        </select>
+                        <button class="cfg-btn cfg-btn-reset" id="agentStoreRefreshBtn" onclick="refreshAgentStore()"><i class="fas fa-sync-alt"></i> 刷新</button>
+                    </div>
+                    <div id="agentStoreSummary" style="font-size:0.85rem;color:#888;margin-bottom:16px;">加载中…</div>
+
+                    <div class="table-scroll" id="agentStoreScroll">
+                        <table class="result-table" style="white-space:nowrap;">
+                            <thead><tr><th class="col-seq">序号</th><th>ns</th><th>key</th><th>value</th><th class="col-date">更新时间</th><th class="col-action">操作</th></tr></thead>
+                            <tbody id="agentStoreTbody"><tr><td colspan="6" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
+                        </table>
+                    </div>
+                    <div id="agentStorePager" style="margin-top:12px;display:flex;align-items:center;justify-content:flex-end;gap:8px;"></div>
+                </div>
+
+                <!-- Tab 2：使用说明 -->
+                <div class="sub-panel" id="sub-agentstore-help">
+                    <div id="agentStoreHelpToc" style="float:right;width:220px;margin-left:24px;padding:16px;background:#f8f9fb;border-radius:8px;border:1px solid #eef1f6;overflow-y:auto;max-height:70vh;position:sticky;top:0;"></div>
+                    <div id="agentStoreHelpRender" class="md-render md-body" style="min-height:300px;"></div>
+                </div>
+            </div>
+
+            <!-- ========== 服务试用 ========== -->
             <div class="cfg-section" id="section-simulate">
-                <h2><i class="fas fa-flask"></i> 操作模拟</h2>
+                <h2><i class="fas fa-flask"></i> 服务试用</h2>
 
                 <div class="sim-layout">
                     <div class="sim-input">
                         <div class="form-g" style="display:flex;align-items:flex-end;gap:12px;">
                             <div style="flex:1;max-width:420px;">
-                                <label>选择访问路径 <span style="color:#e53935;">*</span></label>
+                                <label>选择服务 <span style="color:#e53935;">*</span></label>
                                 <select id="simIface" required>
-                                    <option value="">-- 请选择访问路径 --</option>
+                                    <option value="">-- 请选择服务 --</option>
                                 </select>
                             </div>
                             <button id="simSubmit" class="cfg-btn cfg-btn-save" style="flex-shrink:0;">
@@ -223,9 +301,9 @@
                 </div>
             </div>
 
-            <!-- ========== 任务监控 ========== -->
+            <!-- ========== 过程跟踪 ========== -->
             <div class="cfg-section" id="section-tasks">
-                <h2><i class="fas fa-list-alt"></i> 任务监控</h2>
+                <h2><i class="fas fa-list-alt"></i> 过程跟踪</h2>
                 <div style="display:flex;gap:12px;margin-bottom:20px;flex-wrap:wrap;align-items:flex-end;">
                     <div class="form-g" style="margin-bottom:0;flex:1;min-width:220px;max-width:610px;display:flex;align-items:center;gap:8px;">
                         <input type="text" id="tasksTaskId" placeholder="输入 Task ID" style="flex:1;">
@@ -239,7 +317,7 @@
                 </div>
                 <div class="table-scroll" id="tasksTableWrap">
 <table class="result-table" id="tasksTable">
-                    <thead id="tasksThead"><tr><th class="col-seq">序号</th><th class="col-title">标题</th><th>访问路径</th><th>状态</th><th class="col-date">开始时间</th><th class="col-date">完成时间</th><th class="col-action">跟踪</th></tr></thead>
+                    <thead id="tasksThead"><tr><th class="col-seq">序号</th><th class="col-title">任务标题</th><th>服务路径</th><th>状态</th><th class="col-date">开始时间</th><th class="col-date">完成时间</th><th class="col-action">跟踪</th></tr></thead>
                     <tbody id="tasksTbody"><tr><td colspan="7" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                 </table>
 </div>
@@ -261,7 +339,7 @@
                     <div class="modal-sm">
                         <h3><i class="fas fa-redo"></i> 重跑任务</h3>
                         <div style="font-size:0.88rem;color:#555;margin:12px 0 18px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                            <span style="color:#888;">访问路径</span>
+                            <span style="color:#888;">服务路径</span>
                             <code id="rerunPath" style="background:#f5f6fa;padding:2px 8px;border-radius:4px;border:1px solid #e3e8ef;">-</code>
                             <span id="rerunName" style="color:#999;font-size:0.82rem;"></span>
                         </div>
@@ -322,9 +400,9 @@
                     </div>
                 </div>
 
-                <!-- ========== 任务审查 ========== -->
+                <!-- ========== 结果审查 ========== -->
                 <div class="cfg-section" id="section-audit">
-                    <h2><i class="fas fa-search"></i> 任务审查</h2>
+                    <h2><i class="fas fa-search"></i> 结果审查</h2>
 
                     <div style="display:flex;gap:12px;margin-bottom:20px;flex-wrap:wrap;align-items:flex-end;">
                         <div class="form-g" style="margin-bottom:0;flex:1;min-width:220px;max-width:610px;display:flex;align-items:center;gap:8px;">
@@ -348,7 +426,7 @@
 
                     <div class="table-scroll" id="auditTableWrap">
 <table class="result-table" id="auditTable">
-                        <thead id="auditThead"><tr><th class="col-seq">序号</th><th class="col-title">标题</th><th>访问路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">时间线</th></tr></thead>
+                        <thead id="auditThead"><tr><th class="col-seq">序号</th><th class="col-title">任务标题</th><th>服务路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">时间线</th></tr></thead>
                         <tbody id="auditTbody"><tr><td colspan="7" style="text-align:center;color:#999;">加载中...</td></tr></tbody>
                     </table>
 </div>
@@ -414,6 +492,7 @@
                                 <button id="pdfZoomOut" class="cfg-btn-sm" title="缩小"><i class="fas fa-search-minus"></i></button>
                                 <span id="pdfZoomLabel" style="font-size:0.82rem;color:#555;min-width:44px;text-align:center;">100%</span>
                                 <button id="pdfZoomIn" class="cfg-btn-sm" title="放大"><i class="fas fa-search-plus"></i></button>
+                                <button id="pdfDownloadBtn" class="cfg-btn-sm" title="下载 PDF"><i class="fas fa-download"></i></button>
                             </div>
                             <div id="pdfCanvasWrap" style="flex:1;overflow:auto;background:#525659;border:1px solid #e8eaed;border-top:none;border-radius:0 0 8px 8px;display:flex;justify-content:center;">
                                 <canvas id="pdfCanvas" style="margin:16px auto;box-shadow:0 2px 16px rgba(0,0,0,0.35);"></canvas>
@@ -423,9 +502,9 @@
                     </div>
                 </div>
 
-                <!-- ========== 运行监控 ========== -->
+                <!-- ========== 运行状态 ========== -->
                 <div class="cfg-section" id="section-monitor">
-                    <h2><i class="fas fa-heartbeat"></i> 运行监控</h2>
+                    <h2><i class="fas fa-heartbeat"></i> 运行状态</h2>
                     <div id="monitorSummary" style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:20px;"></div>
                     <div id="monitorControl" style="margin-bottom:20px;"></div>
                     <div id="monitorRunnerList" style="margin-bottom:20px;"></div>
@@ -459,6 +538,12 @@
                         <div class="form-g" style="max-width:610px;margin-top:16px;">
                             <label>任务展示字段（标题）</label>
                             <input type="text" id="displayField" placeholder="例如 form_data.标题，留空 = 不显示标题列" style="width:100%;">
+                        </div>
+
+                        <div class="form-g" style="max-width:610px;margin-top:16px;">
+                            <label>任务最大执行时长（分钟）</label>
+                            <input type="number" id="taskMaxDuration" min="10" max="60" step="1" placeholder="例如 30" style="width:100%;">
+                            <div style="color:#888;font-size:0.8rem;margin-top:6px;">最后一道防线：任务开始执行后超过该时长仍未完成即强制取消；取值 10~60 分钟。</div>
                         </div>
 
                         <h3 style="margin-top:24px;border-top:1px solid #e0e3e8;padding-top:20px;">对外 API 认证</h3>
@@ -554,7 +639,7 @@
                             <div class="cfg-col">
                                 <h4 class="cfg-col-title"><i class="fas fa-file-code"></i> 提示词</h4>
                                 <button class="cfg-btn" onclick="refreshPromptCache()"><i class="fas fa-sync-alt"></i> 刷新</button>
-                                <p style="font-size:0.82rem;color:#888;margin:12px 0 0;">重新扫描 <code>prompts/</code> 目录并刷新内存缓存与访问路径列表，用于异常情况下磁盘与缓存不一致时的兜底。</p>
+                                <p style="font-size:0.82rem;color:#888;margin:12px 0 0;">重新扫描 <code>prompts/</code> 目录并刷新内存缓存与服务目录列表，用于异常情况下磁盘与缓存不一致时的兜底。</p>
                             </div>
                         </div>
                     </div>
@@ -641,7 +726,7 @@
                 </div>
             </div>
 
-            <!-- 提示词模板预览弹窗（置于 section 外层，供访问路径页预览） -->
+            <!-- 提示词模板预览弹窗（置于 section 外层，供服务目录页预览） -->
             <div id="promptPreviewModal" class="modal-overlay" onclick="if(event.target===this)closePromptPreview()">
                 <div class="modal-lg" style="display:flex;flex-direction:column;">
                     <h3 style="display:flex;align-items:center;gap:8px;flex-shrink:0;">

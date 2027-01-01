@@ -72,6 +72,7 @@ async function initNav() {
                 if (tab.dataset.tab === 'interfaces') { switchInterfaceTab('templates'); loadConfigKeys(); loadPreview(); }
                 else if (tab.dataset.tab === 'paths') loadInterfaces();
                 else if (tab.dataset.tab === 'memory') { switchMemoryTab('list'); }
+                else if (tab.dataset.tab === 'agent-store') { switchAgentStoreTab('browse'); }
                 else if (tab.dataset.tab === 'simulate') loadSimulateTab();
                 else if (tab.dataset.tab === 'tasks') loadTasks();
                 else if (tab.dataset.tab === 'sys') { switchSysTab('settings'); loadDataTables(); }
@@ -879,6 +880,7 @@ function switchMemoryTab(name) {
         p.classList.toggle('active', p.id === 'sub-memory-' + name);
     });
     if (name === 'list') loadMemories();
+    else if (name === 'manage') loadMemorySummary();
 }
 
 async function loadMemories() {
@@ -891,24 +893,52 @@ async function loadMemories() {
         const items = (json.data && json.data.items) || [];
         if (items.length === 0) {
             tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#999;padding:24px;">暂无记忆文件，请上传业务知识文档</td></tr>';
+            updateMemorySummary(items);
             return;
         }
         tbody.innerHTML = items.map((m, i) => {
             const name = escHtml(m.filename);
-            const title = escHtml(m.title || '-');
+            const isDb = m.kind === 'db';
+            const typeBadge = isDb ? '<span class="badge" style="margin-left:6px;background:#5c6bc0;color:#fff;font-size:0.7rem;padding:2px 6px;border-radius:4px;">db</span>' : '';
+            const editBtn = isDb
+                ? '<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="previewMemoryDb(\'' + escJs(m.filename) + '\')" title="浏览" style="margin-right:4px;"><i class="fas fa-eye"></i></button>'
+                : '<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="previewMemory(\'' + escJs(m.filename) + '\')" title="编辑" style="margin-right:4px;"><i class="fas fa-edit"></i></button>';
+            const updatedAt = m.updated_at ? fmtTs(m.updated_at) : '-';
             const size = m.size ? (m.size < 1024 ? m.size + ' B' : (m.size / 1024).toFixed(1) + ' KB') : '-';
             return '<tr><td class="col-seq">' + (i + 1) + '</td>' +
-                '<td><code style="font-size:0.8rem;">' + name + '</code></td>' +
-                '<td>' + title + '</td>' +
+                '<td><code style="font-size:0.8rem;">' + name + '</code>' + typeBadge + '</td>' +
+                '<td class="col-date">' + updatedAt + '</td>' +
                 '<td>' + size + '</td>' +
-                '<td class="col-action">' +
-                '<button class="cfg-btn-sm cfg-btn-icon cfg-btn-icon-primary" onclick="previewMemory(\'' + escJs(m.filename) + '\')" title="编辑" style="margin-right:4px;"><i class="fas fa-edit"></i></button>' +
+                '<td class="col-action">' + editBtn +
                 '<button class="cfg-btn-danger-sm" onclick="deleteMemoryFile(\'' + escJs(m.filename) + '\')" title="删除"><i class="fas fa-trash-alt"></i></button>' +
                 '</td></tr>';
         }).join('');
+        updateMemorySummary(items);
     } catch (err) {
         tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:#e53e3e;padding:24px;">加载失败: ' + escHtml(err.message) + '</td></tr>';
     }
+}
+
+// 汇总记忆文件数量与总大小，用于「文件管理」面板
+async function loadMemorySummary() {
+    try {
+        const res = await fetch(API + '/memory');
+        const json = await res.json();
+        const items = (json.data && json.data.items) || [];
+        updateMemorySummary(items);
+    } catch (err) {
+        const el = document.getElementById('memorySummary');
+        if (el) el.textContent = '无法获取记忆文件信息';
+    }
+}
+
+function updateMemorySummary(items) {
+    const el = document.getElementById('memorySummary');
+    if (!el) return;
+    const totalSize = items.reduce((s, m) => s + (m.size || 0), 0);
+    el.textContent = items.length === 0
+        ? '当前无记忆文件'
+        : '当前共 ' + items.length + ' 个文件，总大小 ' + (totalSize < 1024 ? totalSize + ' B' : (totalSize / 1024).toFixed(1) + ' KB');
 }
 
 function escJs(s) {
@@ -919,7 +949,7 @@ function escJs(s) {
 async function uploadMemory() {
     const input = document.getElementById('memoryFileInput');
     const file = input.files[0];
-    if (!file) return toast('请选择 .md / .xmind 文件', 'error');
+    if (!file) return toast('请选择 .md / .db / .xmind / .tar.gz / .tgz / .zip 文件', 'error');
 
     // 单文件快速预检（.md / .xmind 都适用，压缩包后端处理）
     const singleFile = /\.(md|xmind)$/i.test(file.name);
@@ -1177,7 +1207,7 @@ function renderTasksHeader() {
     const thead = document.getElementById('tasksThead');
     const showTitle = !!_tasksDisplayField;
     const titleTh = showTitle ? '<th class="col-title">标题</th>' : '';
-    thead.innerHTML = '<tr><th class="col-seq">序号</th>' + titleTh + '<th>访问路径</th><th>状态</th><th class="col-date">开始时间</th><th class="col-date">完成时间</th><th class="col-action">跟踪</th></tr>';
+    thead.innerHTML = '<tr><th class="col-seq">序号</th>' + titleTh + '<th>服务路径</th><th>状态</th><th class="col-date">开始时间</th><th class="col-date">完成时间</th><th class="col-action">跟踪</th></tr>';
     return showTitle;
 }
 
@@ -1325,7 +1355,7 @@ function taskDetailHtml(t) {
     let html = '<div class="task-info-bar" style="flex-shrink:0;">' +
         '<div class="task-info-row"><span class="task-info-label">标题：</span>' + escHtml(t.title || '-') + '</div>' +
         '<div class="task-info-row"><span class="task-info-label">Task ID：</span>' + escHtml(t.task_id) + '<span class="task-info-label" style="margin-left:8px;">LinkID：</span>' + escHtml(t.linkid || '-') + '<span class="task-info-label" style="margin-left:8px;">Session：</span>' + escHtml((t.session_id || '-').substring(0,8)) + '</div>' +
-        '<div class="task-info-row"><span class="task-info-label">访问路径：</span><span title="' + escHtml(ifacePathTip(t.path)) + '">' + escHtml(t.path || '-') + '</span><span class="task-info-label" style="margin-left:8px;">状态：</span>' + statusText(t.status) + '</div>' +
+        '<div class="task-info-row"><span class="task-info-label">服务路径：</span><span title="' + escHtml(ifacePathTip(t.path)) + '">' + escHtml(t.path || '-') + '</span><span class="task-info-label" style="margin-left:8px;">状态：</span>' + statusText(t.status) + '</div>' +
         '<div class="task-info-row"><span class="task-info-label">创建：</span>' + fmtTs(t.created_at) + '<span class="task-info-label" style="margin-left:8px;">开始：</span>' + fmtTs(t.start_at) + '<span class="task-info-label" style="margin-left:8px;">完成：</span>' + fmtTs(t.finished_at) + '</div>' +
         (errMsg ? '<div class="task-info-row" style="color:#c62828;"><span class="task-info-label">错误信息：</span>' + escHtml(errMsg) + '</div>' : '') +
         '</div>';
@@ -1538,7 +1568,7 @@ async function loadSimulateTab() {
     const json = await res.json();
     const list = Array.isArray(json.data) ? json.data : [];
     const sel = document.getElementById('simIface');
-    sel.innerHTML = '<option value="">-- 请选择访问路径 --</option>' +
+    sel.innerHTML = '<option value="">-- 请选择服务 --</option>' +
         list.map(i => '<option value="' + escHtml(i.path) + '">' + escHtml(i.name) + ' (' + escHtml(i.path) + ')</option>').join('');
 
     if (!document.getElementById('simBody').value.trim()) {
@@ -1558,7 +1588,7 @@ document.getElementById('simSubmit').addEventListener('click', async () => {
     const ifacePath = document.getElementById('simIface').value;
     const bodyStr = document.getElementById('simBody').value.trim();
 
-    if (!ifacePath) return toast('请选择访问路径', 'error');
+    if (!ifacePath) return toast('请选择服务', 'error');
     if (!bodyStr) return toast('请输入请求体 JSON', 'error');
 
     let requestBody;
@@ -1742,6 +1772,11 @@ async function loadSysConfig() {
             if (sessionKey) sessionKey.value = json.data.sys.session_key || '';
             const displayField = document.getElementById('displayField');
             if (displayField) displayField.value = json.data.sys.display_field || '';
+            const taskMaxDuration = document.getElementById('taskMaxDuration');
+            if (taskMaxDuration) {
+                const ms = parseInt(json.data.sys.task_max_duration_ms, 10);
+                taskMaxDuration.value = Number.isFinite(ms) ? Math.round(ms / 60000) : 30;
+            }
             const apiEnabled = json.data.api && json.data.api.auth_enabled;
             const hasToken = json.data.api && json.data.api.has_token;
             document.getElementById('apiAuthEnabled').checked = apiEnabled || false;
@@ -1782,6 +1817,7 @@ async function saveSysConfig() {
     try {
         const sessionKey = document.getElementById('sessionKey')?.value || '';
         const displayField = document.getElementById('displayField')?.value || '';
+        const taskMaxDurationMin = document.getElementById('taskMaxDuration')?.value || '';
         const res = await fetch(API + '/sys-config', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -1789,7 +1825,8 @@ async function saveSysConfig() {
                 sys: {
                     name: document.getElementById('sysName').value,
                     session_key: sessionKey,
-                    display_field: displayField
+                    display_field: displayField,
+                    task_max_duration_ms: taskMaxDurationMin ? String(Math.round(parseFloat(taskMaxDurationMin) * 60000)) : ''
                 },
                 api: {
                     auth_enabled: document.getElementById('apiAuthEnabled').checked,
@@ -2048,7 +2085,7 @@ function renderTraceList(items, total, label) {
 
     let html = '<div style="font-size:0.82rem;color:#888;margin-bottom:8px;">' + label + '，共 ' + total + ' 条</div>';
     html += '<div class="table-scroll"><table class="result-table"><thead><tr>'
-        + '<th class="col-seq">序号</th><th>标题</th><th>访问路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">操作</th>'
+        + '<th class="col-seq">序号</th><th>标题</th><th>服务路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">操作</th>'
         + '</tr></thead><tbody>';
     items.forEach((t, idx) => {
         html += '<tr>'
@@ -2241,7 +2278,7 @@ function buildTraceMd(t, messages, totalTokens) {
     lines.push('- Task ID: `' + t.task_id + '`');
     lines.push('- Link ID: `' + (t.linkid || '-') + '`');
     lines.push('- Session ID: `' + (t.session_id || '-') + '`');
-    lines.push('- 访问路径: `' + (t.path || '-') + '`');
+    lines.push('- 服务路径: `' + (t.path || '-') + '`');
     lines.push('- 消息总数: ' + messages.length);
     lines.push('- 总 tokens: ' + (totalTokens || 0).toLocaleString());
     lines.push('- 导出时间: ' + fmtTimelineTs(new Date().toISOString()));
@@ -2535,7 +2572,7 @@ function renderAuditHeader() {
     const thead = document.getElementById('auditThead');
     const showTitle = !!_auditDisplayField;
     const titleTh = showTitle ? '<th class="col-title">标题</th>' : '';
-    thead.innerHTML = '<tr><th class="col-seq">序号</th>' + titleTh + '<th>访问路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">时间线</th></tr>';
+    thead.innerHTML = '<tr><th class="col-seq">序号</th>' + titleTh + '<th>服务路径</th><th>状态</th><th class="col-date">创建时间</th><th class="col-action">时间线</th></tr>';
     return showTitle;
 }
 
@@ -2808,6 +2845,7 @@ let _pdfPage = 1;           // 当前页码
 let _pdfScale = 1.0;        // 当前缩放比例
 let _pdfRenderTask = null;   // 进行中的渲染任务（快速切页时取消）
 let _previewSeq = 0;        // 预览请求序号：每次打开预览自增，旧请求的异步回调据此判断是否已过期
+let _currentPdfUrl = '';    // 当前 PDF 预览的 file-raw URL（供下载按钮用）
 
 // 懒加载 pdf.js 模块（避免每个非 PDF 预览都加载 2MB 资源）
 async function _loadPdfjs() {
@@ -2882,12 +2920,18 @@ function _bindPdfToolbar() {
     const next = document.getElementById('pdfNext');
     const zin = document.getElementById('pdfZoomIn');
     const zout = document.getElementById('pdfZoomOut');
+    const dl = document.getElementById('pdfDownloadBtn');
     if (prev && !prev._bound) {
         prev._bound = true;
         prev.addEventListener('click', () => { if (_pdfDoc && _pdfPage > 1) _renderPdfPage(_pdfPage - 1); });
         next.addEventListener('click', () => { if (_pdfDoc && _pdfPage < _pdfDoc.numPages) _renderPdfPage(_pdfPage + 1); });
         zin.addEventListener('click', () => { if (!_pdfDoc) return; _pdfScale = Math.min(3.0, _pdfScale + 0.25); document.getElementById('pdfZoomLabel').textContent = Math.round(_pdfScale * 100) + '%'; _renderPdfPage(_pdfPage); });
         zout.addEventListener('click', () => { if (!_pdfDoc) return; _pdfScale = Math.max(0.25, _pdfScale - 0.25); document.getElementById('pdfZoomLabel').textContent = Math.round(_pdfScale * 100) + '%'; _renderPdfPage(_pdfPage); });
+        if (dl) dl.addEventListener('click', () => {
+            if (_currentPdfUrl) {
+                window.location.href = _currentPdfUrl + '&download=1';
+            }
+        });
     }
 }
 
@@ -2926,6 +2970,7 @@ async function previewSessionFile(relPath) {
         contentEl.style.display = 'none';
         if (modeBtn) modeBtn.style.display = 'none';
         const rawUrl = API + '/sessions/' + encodeURIComponent(_sessionFilesSessionId) + '/file-raw?path=' + encodeURIComponent(relPath);
+        _currentPdfUrl = rawUrl;
         try {
             await _renderPdfFromUrl(rawUrl, seq);
         } catch (e) {
@@ -3549,7 +3594,7 @@ function auditTimelineHtml(t) {
 function buildAuditEvents(t) {
     const events = [];
     // 1. 任务创建
-    events.push({ time: t.created_at, type: 'create', title: '任务创建', detail: '访问路径: ' + (t.path || '-') });
+    events.push({ time: t.created_at, type: 'create', title: '任务创建', detail: '服务路径: ' + (t.path || '-') });
     // 2. 收到请求数据
     if (t.request_body) {
         events.push({ time: t.created_at, type: 'input', title: '收到请求数据', detail: jsonFmt(t.request_body) });
@@ -3872,4 +3917,322 @@ function bindMdMode(opts) {
     setMode('render');
     rerender();
     if (contentEl) contentEl.textContent = opts.raw || '';
+}
+
+// ============================================================
+// 数据共享（agent-store） + 记忆库 .db 浏览 + 新建记忆文件
+// ============================================================
+
+// 表格加载蒙版：请求期间在指定 .table-scroll 容器上覆盖半透明遮罩 + 菊花。
+function setTableLoading(containerId, loading) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    container.classList.toggle('table-loading', loading);
+    if (loading) {
+        if (!container.querySelector('.table-loading-mask')) {
+            const mask = document.createElement('div');
+            mask.className = 'table-loading-mask';
+            mask.innerHTML = '<div class="table-loading-inner"><i class="fas fa-spinner fa-spin"></i><div class="table-loading-text">加载中...</div></div>';
+            container.appendChild(mask);
+        }
+    } else {
+        const mask = container.querySelector('.table-loading-mask');
+        if (mask) mask.remove();
+    }
+}
+
+// ==== 数据共享 ====
+const AGENT_STORE_PAGE_SIZE = 10;
+let _agentStorePage = 1;
+let _agentStoreNs = '';
+
+function switchAgentStoreTab(name) {
+    document.querySelectorAll('#section-agent-store .sub-tab').forEach(b => {
+        b.classList.toggle('active', b.dataset.subtab === name);
+    });
+    document.querySelectorAll('#section-agent-store .sub-panel').forEach(p => {
+        p.classList.toggle('active', p.id === 'sub-agentstore-' + name);
+    });
+    if (name === 'browse') {
+        loadAgentStoreOverview();
+        loadAgentStore(_agentStorePage || 1);
+    } else if (name === 'help') {
+        loadAgentStoreHelp();
+    }
+}
+
+async function loadAgentStoreHelp() {
+    const renderEl = document.getElementById('agentStoreHelpRender');
+    const tocEl = document.getElementById('agentStoreHelpToc');
+    if (!renderEl) return;
+    renderEl.innerHTML = '<i class="fas fa-spinner fa-spin"></i> 加载中...';
+    try {
+        const res = await fetch(API + '/agent-store/help');
+        const json = await res.json();
+        if (json.code !== 0) {
+            renderEl.innerHTML = '<div style="color:#e53e3e;padding:24px;">加载失败: ' + escHtml(json.message || '未知错误') + '</div>';
+            return;
+        }
+        renderMarkdownLayout({ raw: json.data.content, bodyEl: renderEl, tocEl: tocEl });
+    } catch (err) {
+        renderEl.innerHTML = '<div style="color:#e53e3e;padding:24px;">加载失败: ' + escHtml(err.message) + '</div>';
+    }
+}
+
+async function loadAgentStoreOverview() {
+    try {
+        const res = await fetch(API + '/agent-store');
+        const json = await res.json();
+        if (json.code !== 0) {
+            document.getElementById('agentStoreSummary').textContent = '加载失败: ' + (json.message || '未知错误');
+            return;
+        }
+        const overview = (json.data && json.data.overview) || [];
+        const retention = (json.data && json.data.retention_days) || 7;
+        const el = document.getElementById('agentStoreRetentionDays');
+        if (el) el.textContent = retention;
+
+        const nsSel = document.getElementById('agentStoreNs');
+        const current = _agentStoreNs;
+        nsSel.innerHTML = '<option value="">全部</option>' + overview.map(o =>
+            '<option value="' + escHtml(o.ns) + '"' + (o.ns === current ? ' selected' : '') + '>' + escHtml(o.ns) + '（' + o.keyCount + ' 键）</option>'
+        ).join('');
+        _agentStoreNs = current;
+
+        const totalKeys = overview.reduce((s, o) => s + (o.keyCount || 0), 0);
+        document.getElementById('agentStoreSummary').textContent = overview.length === 0
+            ? '当前无共享数据'
+            : '共 ' + overview.length + ' 个命名空间，' + totalKeys + ' 条数据';
+    } catch (err) {
+        document.getElementById('agentStoreSummary').textContent = '加载失败: ' + err.message;
+    }
+}
+
+async function refreshAgentStore() {
+    const btn = document.getElementById('agentStoreRefreshBtn');
+    if (!btn) return;
+    btn.disabled = true;
+    const icon = btn.querySelector('i');
+    const origClass = icon ? icon.className : 'fas fa-sync-alt';
+    if (icon) icon.className = 'fas fa-spinner fa-spin';
+    try {
+        await loadAgentStoreOverview();
+        await loadAgentStore(_agentStorePage || 1);
+    } finally {
+        if (icon) icon.className = origClass;
+        btn.disabled = false;
+    }
+}
+
+async function loadAgentStore(page) {
+    page = page || 1;
+    _agentStorePage = page;
+    const nsSel = document.getElementById('agentStoreNs');
+    const ns = nsSel ? nsSel.value : '';
+    _agentStoreNs = ns;
+
+    setTableLoading('agentStoreScroll', true);
+    try {
+        const params = new URLSearchParams();
+        params.set('page', page);
+        params.set('page_size', AGENT_STORE_PAGE_SIZE);
+        if (ns) params.set('ns', ns);
+        const res = await fetch(API + '/agent-store/preview?' + params.toString());
+        const json = await res.json();
+        if (json.code !== 0) {
+            toast(json.message || '读取失败', 'error');
+            document.getElementById('agentStoreTbody').innerHTML = '<tr><td colspan="6" style="text-align:center;color:#e53e3e;padding:24px;">' + escHtml(json.message || '读取失败') + '</td></tr>';
+            return;
+        }
+        renderAgentStore(json.data || {});
+    } catch (err) {
+        toast('读取失败: ' + err.message, 'error');
+        document.getElementById('agentStoreTbody').innerHTML = '<tr><td colspan="6" style="text-align:center;color:#e53e3e;padding:24px;">读取失败: ' + escHtml(err.message) + '</td></tr>';
+    } finally {
+        setTableLoading('agentStoreScroll', false);
+    }
+}
+
+function renderAgentStore(data) {
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    const total = data.total || 0;
+    const page = data.page || 1;
+    const pageSize = data.pageSize || AGENT_STORE_PAGE_SIZE;
+
+    const tbody = document.getElementById('agentStoreTbody');
+    if (rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#999;padding:24px;">无数据</td></tr>';
+    } else {
+        tbody.innerHTML = rows.map((r, idx) => {
+            const value = r.value === null || r.value === undefined ? '' : String(r.value);
+            const isJson = r.value_type === 'json';
+            const display = isJson ? jsonFmt(value) : value;
+            const short = display.length > 200 ? display.substring(0, 200) + '…' : display;
+            const ns = r.ns || '';
+            const key = r.key || '';
+            const typeBadge = isJson ? '<span class="badge" style="margin-left:4px;background:#5c6bc0;color:#fff;font-size:0.7rem;padding:2px 6px;border-radius:4px;">json</span>' : '';
+            const delBtn = '<button class="cfg-btn-danger-sm" onclick="deleteAgentStoreEntry(\'' + escJs(ns) + '\', \'' + escJs(key) + '\')" title="删除"><i class="fas fa-trash-alt"></i></button>';
+            return '<tr>'
+                + '<td class="col-seq">' + ((page - 1) * pageSize + idx + 1) + '</td>'
+                + '<td>' + escHtml(ns) + '</td>'
+                + '<td>' + escHtml(key) + typeBadge + '</td>'
+                + '<td title="' + escHtml(display) + '" style="max-width:360px;overflow:hidden;text-overflow:ellipsis;">' + escHtml(short) + '</td>'
+                + '<td class="col-date">' + fmtTs(r.updated_at) + '</td>'
+                + '<td class="col-action">' + delBtn + '</td>'
+                + '</tr>';
+        }).join('');
+    }
+
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    document.getElementById('agentStorePager').innerHTML = pagerHtml(page, totalPages, 'loadAgentStore');
+}
+
+async function deleteAgentStoreEntry(ns, key) {
+    if (!confirm('确定删除共享数据 ' + ns + '/' + key + '？')) return;
+    try {
+        const res = await fetch(API + '/agent-store', {
+            method: 'DELETE',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ns, key }),
+        });
+        const json = await res.json();
+        if (json.code !== 0) {
+            toast(json.message || '删除失败', 'error');
+            return;
+        }
+        toast('已删除', 'success');
+        loadAgentStore(_agentStorePage);
+        loadAgentStoreOverview();
+    } catch (err) {
+        toast('删除失败: ' + err.message, 'error');
+    }
+}
+
+// ==== 记忆库 .db 只读浏览 ====
+const MEMORY_DB_PAGE_SIZE = 10;
+let _memoryDbState = { filename: '', currentTable: '', total: 0, page: 1 };
+
+async function previewMemoryDb(filename) {
+    _memoryDbState = { filename, currentTable: '', total: 0, page: 1 };
+    document.getElementById('memoryDbTitle').innerHTML = '<i class="fas fa-database"></i> ' + escHtml(filename);
+    document.getElementById('memoryDbTable').innerHTML = '';
+    document.getElementById('memoryDbThead').innerHTML = '';
+    document.getElementById('memoryDbTbody').innerHTML = '<tr><td style="text-align:center;color:#999;padding:24px;">加载中...</td></tr>';
+    document.getElementById('memoryDbMeta').textContent = '';
+    document.getElementById('memoryDbPager').innerHTML = '';
+    document.getElementById('memoryDbModal').classList.add('show');
+    await loadMemoryDb(1);
+}
+
+async function loadMemoryDb(page) {
+    const st = _memoryDbState;
+    if (!st.filename) return;
+    page = page || 1;
+    const table = document.getElementById('memoryDbTable').value || st.currentTable || '';
+    setTableLoading('memoryDbScroll', true);
+    try {
+        const params = new URLSearchParams();
+        params.set('page', page);
+        params.set('page_size', MEMORY_DB_PAGE_SIZE);
+        if (table) params.set('table', table);
+        const res = await fetch(API + '/memory/' + encodeURIComponent(st.filename) + '/db-preview?' + params.toString());
+        const json = await res.json();
+        if (json.code !== 0) {
+            toast(json.message || '读取失败', 'error');
+            document.getElementById('memoryDbTbody').innerHTML = '<tr><td style="text-align:center;color:#e53e3e;padding:24px;">' + escHtml(json.message || '读取失败') + '</td></tr>';
+            return;
+        }
+        const data = json.data || {};
+        renderMemoryDb(data);
+    } catch (err) {
+        toast('读取数据库失败: ' + err.message, 'error');
+        document.getElementById('memoryDbTbody').innerHTML = '<tr><td style="text-align:center;color:#e53e3e;padding:24px;">读取失败: ' + escHtml(err.message) + '</td></tr>';
+    } finally {
+        setTableLoading('memoryDbScroll', false);
+    }
+}
+
+function renderMemoryDb(data) {
+    const tables = Array.isArray(data.tables) ? data.tables : [];
+    const currentTable = data.currentTable || '';
+    const columns = Array.isArray(data.columns) ? data.columns : [];
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+    const total = data.total || 0;
+    const page = data.page || 1;
+    const pageSize = data.pageSize || MEMORY_DB_PAGE_SIZE;
+
+    _memoryDbState.currentTable = currentTable;
+    _memoryDbState.total = total;
+    _memoryDbState.page = page;
+
+    const sel = document.getElementById('memoryDbTable');
+    sel.innerHTML = tables.map(t =>
+        '<option value="' + escHtml(t.name) + '"' + (t.name === currentTable ? ' selected' : '') + '>' + escHtml(t.name) + '（' + t.rowCount + ' 行）</option>'
+    ).join('');
+
+    document.getElementById('memoryDbMeta').textContent = '共 ' + total + ' 行 · ' + columns.length + ' 列';
+    document.getElementById('memoryDbThead').innerHTML = '<tr>' + columns.map(c => '<th>' + escHtml(c.name) + '</th>').join('') + '</tr>';
+
+    const tbody = document.getElementById('memoryDbTbody');
+    if (rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="' + (columns.length || 1) + '" style="text-align:center;color:#999;padding:24px;">无数据</td></tr>';
+    } else {
+        tbody.innerHTML = rows.map(r => {
+            return '<tr>' + columns.map(c => {
+                const v = r[c.name];
+                const text = v === null || v === undefined ? '' : String(v);
+                const short = text.length > 200 ? text.substring(0, 200) + '…' : text;
+                return '<td title="' + escHtml(text) + '" style="max-width:320px;overflow:hidden;text-overflow:ellipsis;">' + escHtml(short) + '</td>';
+            }).join('') + '</tr>';
+        }).join('');
+    }
+
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    document.getElementById('memoryDbPager').innerHTML = pagerHtml(page, totalPages, 'loadMemoryDb');
+}
+
+function closeMemoryDb() {
+    document.getElementById('memoryDbModal').classList.remove('show');
+}
+
+// ==== 新建记忆文件 ====
+function openNewMemoryFile() {
+    document.getElementById('newMemoryFilename').value = '';
+    document.getElementById('newMemoryFileModal').classList.add('show');
+}
+
+function closeNewMemoryFile() {
+    document.getElementById('newMemoryFileModal').classList.remove('show');
+}
+
+async function createMemoryFile() {
+    let filename = document.getElementById('newMemoryFilename').value.trim();
+    if (!filename) return toast('请输入文件名', 'error');
+    if (!/\.md$/i.test(filename)) return toast('文件名必须以 .md 结尾', 'error');
+
+    try {
+        const res = await fetch(API + '/memory/' + encodeURIComponent(filename) + '/content');
+        const json = await res.json();
+        if (json.code === 0) {
+            toast('文件「' + filename + '」已存在', 'error');
+            return;
+        }
+    } catch (_) { /* 网络错误先放行，后端 create 校验会兜底 */ }
+
+    closeNewMemoryFile();
+
+    _memoryEditState.filename = filename;
+    _memoryEditState.baseHash = '';
+    _memoryEditState.original = '';
+    _memoryEditState.viewMode = 'source';
+    _memoryEditState.editing = true;
+
+    document.getElementById('memoryModalTitle').innerHTML = '<i class="fas fa-file-alt"></i> ' + escHtml(filename) + ' <span style="color:#2e7d32;font-size:0.78rem;">（新建）</span>';
+    _memoryMdState.raw = '';
+    renderMemoryLayout();
+    document.getElementById('memoryContent').textContent = '';
+    document.getElementById('memoryEditor').value = '';
+    _applyMemoryView();
+    document.getElementById('memoryModal').classList.add('show');
+    setTimeout(function () { document.getElementById('memoryEditor').focus(); }, 100);
 }

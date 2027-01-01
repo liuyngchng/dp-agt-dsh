@@ -19,6 +19,7 @@ type PromptFile struct {
 	Name     string // 从文件中提取的标题
 	Content  string // 文件内容
 	MtimeMs  int64  // 文件系统修改时间（Unix 毫秒时间戳），页面「更新时间」以此为准
+	AbsPath  string // 磁盘绝对路径，用于缓存命中时对比 mtime 检测磁盘变更（内部字段）
 }
 
 // ScanPromptsDir 扫描 prompts/ 目录，返回 path → PromptFile 映射
@@ -75,17 +76,29 @@ func walk(dir, prefix string, m map[string]*PromptFile, list *[]PromptFile) {
 				mtimeMs = info.ModTime().UnixMilli()
 			}
 
-			pf := &PromptFile{Filename: rel, Path: relPath, Name: title, Content: text, MtimeMs: mtimeMs}
+			absPath, _ := filepath.Abs(full)
+			pf := &PromptFile{Filename: rel, Path: relPath, Name: title, Content: text, MtimeMs: mtimeMs, AbsPath: absPath}
 			m[relPath] = pf
 			*list = append(*list, *pf)
 		}
 	}
 }
 
-// LoadPromptFromDisk 从 prompts/ 目录读取指定 path 对应的提示词
+// LoadPromptFromDisk 从 prompts/ 目录读取指定 path 对应的提示词。
+// 先取内存缓存，若磁盘 mtime 比缓存新（绕过界面直接改文件），重新读盘同步缓存。
 func LoadPromptFromDisk(path string) string {
 	if pf := promptCache[path]; pf != nil {
-		return pf.Content
+		if pf.AbsPath != "" {
+			if st, err := os.Stat(pf.AbsPath); err == nil && st.ModTime().UnixMilli() == pf.MtimeMs {
+				return pf.Content
+			}
+		} else {
+			return pf.Content
+		}
+		// 磁盘有变更（mtime 变化或文件删除），重新读取。
+		if fresh := reloadPromptFileFromDisk(path); fresh != "" {
+			return fresh
+		}
 	}
 	// 兜底
 	filename := path + ".md"
@@ -97,6 +110,30 @@ func LoadPromptFromDisk(path string) string {
 		if data, err := os.ReadFile(p); err == nil {
 			return string(data)
 		}
+	}
+	return ""
+}
+
+// reloadPromptFileFromDisk 重新读取单个提示词文件并更新缓存，返回最新内容。
+func reloadPromptFileFromDisk(path string) string {
+	filename := path + ".md"
+	candidates := []string{
+		filepath.Join("prompts", filename),
+		filepath.Join("..", "prompts", filename),
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		text := string(data)
+		abs, _ := filepath.Abs(p)
+		var mtimeMs int64
+		if info, err := os.Stat(p); err == nil {
+			mtimeMs = info.ModTime().UnixMilli()
+		}
+		promptCache[path] = &PromptFile{Filename: filename, Path: path, Content: text, MtimeMs: mtimeMs, AbsPath: abs}
+		return text
 	}
 	return ""
 }
@@ -120,10 +157,21 @@ func RenderPrompt(template string, requestBody map[string]interface{}, taskID ..
 
 // RenderPromptWithRawBody 与 RenderPrompt 一致，但额外接收原始 JSON 字符串，
 // 使 {{request.body}} 展开时保留 key 顺序（json.Indent 只重排空白、不改 key 顺序）。
+// 同时支持 {{agent_store_ns}} 占位符：渲染为接口路径的点号形式（doc1/auto → doc1.auto）。
 func RenderPromptWithRawBody(template string, requestBody map[string]interface{}, bodyJSON string, taskID ...string) string {
+	return RenderPromptWithRawBodyAndPath(template, requestBody, bodyJSON, "", taskID...)
+}
+
+// RenderPromptWithRawBodyAndPath 在 RenderPromptWithRawBody 基础上额外接收接口路径，
+// 用于 {{agent_store_ns}} 渲染（路径的点号形式）。interfacePath 为空时该占位符渲染为空。
+func RenderPromptWithRawBodyAndPath(template string, requestBody map[string]interface{}, bodyJSON, interfacePath string, taskID ...string) string {
 	result := template
 	if len(taskID) > 0 && taskID[0] != "" {
 		result = strings.ReplaceAll(result, "{{task_id}}", taskID[0])
+	}
+	if interfacePath != "" {
+		ns := strings.ReplaceAll(interfacePath, "/", ".")
+		result = strings.ReplaceAll(result, "{{agent_store_ns}}", ns)
 	}
 	re := regexp.MustCompile(`\{\{(request\.[^}]+)\}\}`)
 	return re.ReplaceAllStringFunc(result, func(match string) string {
@@ -219,6 +267,18 @@ func BuildBusinessEnv(cfgVals map[string]string) map[string]string {
 	}
 	if v := cfgVals["callback.token"]; v != "" {
 		env["DP_CALLBACK_AUTH"] = v
+	}
+	// 数据共享（agent-store）接口地址与鉴权令牌。地址默认值可在进程环境变量覆盖；
+	// 令牌来自 prompt_config 的 agent_store.api_token（无则不下发）。
+	// 注意：DSH SDK 会清洗名字中含 TOKEN 的环境变量，故令牌变量用 DP_AGENT_STORE_AUTH 结尾，
+	// 与仓库统一的 *_AUTH 约定一致（见 CLAUDE.md 的 DSH SDK 清洗坑）。
+	agentStoreURL := os.Getenv("DP_AGENT_STORE_URL")
+	if agentStoreURL == "" {
+		agentStoreURL = "https://dp-agt-control:20001/api/store"
+	}
+	env["DP_AGENT_STORE_URL"] = agentStoreURL
+	if v := cfgVals["agent_store.api_token"]; v != "" {
+		env["DP_AGENT_STORE_AUTH"] = v
 	}
 	return env
 }

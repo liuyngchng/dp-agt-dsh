@@ -273,6 +273,13 @@ func (s *Store) migrate() error {
 		)
 		slog.Info("seeded default admin user (admin/admin)")
 	}
+
+	// 系统级默认值：仅在 key 不存在时写入，不覆盖管理员已保存的值。
+	// task_max_duration_ms：任务自进入 processing 起的最大执行时长（毫秒），1800000 = 30 分钟；取值 10~60 分钟。
+	_, _ = s.db.Exec(
+		`INSERT OR IGNORE INTO config (key, value, note) VALUES (?, ?, ?)`,
+		"sys.task_max_duration_ms", "1800000", "任务最大执行时长（毫秒，10~60 分钟）",
+	)
 	return nil
 }
 

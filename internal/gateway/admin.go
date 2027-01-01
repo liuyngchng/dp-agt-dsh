@@ -119,24 +119,25 @@ func (h *AdminHandler) HandleNav(w http.ResponseWriter, r *http.Request) {
 	tabs := []tab{}
 	if isAdmin {
 		tabs = append(tabs,
-			tab{"paths", "fa-list", "访问路径"},
-			tab{"interfaces", "fa-brain", "模板管理"},
+			tab{"paths", "fa-list", "服务目录"},
+			tab{"interfaces", "fa-briefcase", "岗位配置"},
 			tab{"memory", "fa-memory", "记忆管理"},
-			tab{"simulate", "fa-flask", "操作模拟"},
-			tab{"tasks", "fa-list-alt", "任务监控"},
+			tab{"agent-store", "fa-share-nodes", "数据共享"},
+			tab{"simulate", "fa-flask", "服务试用"},
+			tab{"tasks", "fa-list-alt", "过程跟踪"},
 		)
 	} else {
 		tabs = append(tabs,
-			tab{"paths", "fa-list", "访问路径"},
-			tab{"tasks", "fa-list-alt", "任务监控"},
+			tab{"paths", "fa-list", "服务目录"},
+			tab{"tasks", "fa-list-alt", "过程跟踪"},
 		)
 	}
-	tabs = append(tabs, tab{"audit", "fa-search", "任务审查"})
+	tabs = append(tabs, tab{"audit", "fa-search", "结果审查"})
 	if isAdmin {
 		tabs = append(tabs,
 			tab{"sessions", "fa-comments", "会话管理"},
-			tab{"monitor", "fa-heartbeat", "运行监控"},
-			tab{"sys", "fa-sliders-h", "系统设置"},
+			tab{"monitor", "fa-heartbeat", "运行状态"},
+			tab{"sys", "fa-sliders-h", "系统管理"},
 			tab{"users", "fa-users", "用户管理"},
 		)
 	}
@@ -442,13 +443,13 @@ func (h *AdminHandler) HandleAdminTaskCancel(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	switch h.queue.CancelTask(taskID) {
+	switch h.queue.CancelTask(taskID, engine.CancelSourceAdmin) {
 	case "processing":
 		writeJSON(w, 200, resp(0, "任务停止中", taskID, task.LinkID, nil))
 	case "pending":
 		_ = h.store.UpdateTaskResult(taskID, map[string]interface{}{
 			"status":        string(store.StatusCancelled),
-			"error_message": "任务已被管理员取消",
+			"error_message": engine.CancelSourceAdminMsg(),
 			"finished_at":   store.TimeNowFmt(),
 			"finished_ts":   store.TimeNowMs(),
 		})
@@ -1026,11 +1027,15 @@ func (h *AdminHandler) HandleSysConfig(w http.ResponseWriter, r *http.Request) {
 	if displayField == "" {
 		displayField = h.cfg.Sys.DisplayField
 	}
+	taskMaxDurationMs := h.store.GetConfig("sys.task_max_duration_ms")
+	if taskMaxDurationMs == "" {
+		taskMaxDurationMs = "1800000"
+	}
 	hasToken := h.store.GetConfig("api_auth_token") != ""
 	authEnabled := h.store.GetConfig("api_auth_enabled") == "1"
 	authToken := decryptAPIToken(h.store)
 	writeJSON(w, 200, map[string]interface{}{"code": 0, "data": map[string]interface{}{
-		"sys": map[string]interface{}{"name": name, "session_key": sessionKey, "display_field": displayField},
+		"sys": map[string]interface{}{"name": name, "session_key": sessionKey, "display_field": displayField, "task_max_duration_ms": taskMaxDurationMs},
 		"api": map[string]interface{}{
 			"auth_enabled": authEnabled,
 			"auth_token":   authToken, // 明文回显（仅管理员）
@@ -1059,9 +1064,10 @@ func decryptAPIToken(s *store.Store) string {
 func (h *AdminHandler) HandleSysConfigSave(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Sys struct {
-			Name         string `json:"name"`
-			SessionKey   string `json:"session_key"`
-			DisplayField string `json:"display_field"`
+			Name              string `json:"name"`
+			SessionKey        string `json:"session_key"`
+			DisplayField      string `json:"display_field"`
+			TaskMaxDurationMs string `json:"task_max_duration_ms"`
 		} `json:"sys"`
 		API struct {
 			AuthEnabled bool   `json:"auth_enabled"`
@@ -1084,6 +1090,18 @@ func (h *AdminHandler) HandleSysConfigSave(w http.ResponseWriter, r *http.Reques
 		_ = h.store.SetConfig("sys.display_field", strings.TrimSpace(body.Sys.DisplayField), "任务展示字段（JSON 根路径）")
 	} else {
 		_ = h.store.DelConfig("sys.display_field")
+	}
+	// 任务最大执行时长（毫秒）：取值钳制在 [10, 60] 分钟之间，非法值回默认。
+	if body.Sys.TaskMaxDurationMs != "" {
+		if n, err := strconv.Atoi(body.Sys.TaskMaxDurationMs); err == nil {
+			if n < engine.TaskMaxDurationMinMs {
+				n = engine.TaskMaxDurationMinMs
+			}
+			if n > engine.TaskMaxDurationMaxMs {
+				n = engine.TaskMaxDurationMaxMs
+			}
+			_ = h.store.SetConfig("sys.task_max_duration_ms", strconv.Itoa(n), "任务最大执行时长（毫秒，10~60 分钟）")
+		}
 	}
 	if strings.TrimSpace(body.API.AuthToken) != "" {
 		token := strings.TrimSpace(body.API.AuthToken)
@@ -1659,6 +1677,7 @@ func (h *AdminHandler) HandlePromptPreview(w http.ResponseWriter, r *http.Reques
 	type fv struct {
 		File      string `json:"file"`
 		Raw       string `json:"raw"`
+		Mtime     string `json:"mtime"`
 		Variables []struct {
 			Type  string `json:"type"`
 			Label string `json:"label"`
@@ -1676,6 +1695,7 @@ func (h *AdminHandler) HandlePromptPreview(w http.ResponseWriter, r *http.Reques
 	envMap["DP_DOC_FILE_URL_AUTH"] = struct{ key, note string }{"doc.file_url_token", "文件下载 Bearer Token"}
 	envMap["DP_DOC_AUDIT_AUTH"] = struct{ key, note string }{"doc_audit.token", "文档审核服务 Token"}
 	envMap["DP_CALLBACK_AUTH"] = struct{ key, note string }{"callback.token", "回调 Token"}
+	envMap["DP_AGENT_STORE_AUTH"] = struct{ key, note string }{"agent_store.api_token", "数据共享鉴权 Token"}
 
 	extractVariables := func(content string) []struct {
 		Type  string `json:"type"`
@@ -1759,7 +1779,11 @@ func (h *AdminHandler) HandlePromptPreview(w http.ResponseWriter, r *http.Reques
 				return nil
 			}
 			raw := string(data)
-			out = append(out, fv{File: rel, Raw: raw, Variables: extractVariables(raw)})
+			mtime := ""
+			if st, err := os.Stat(path); err == nil {
+				mtime = st.ModTime().Format(time.RFC3339)
+			}
+			out = append(out, fv{File: rel, Raw: raw, Mtime: mtime, Variables: extractVariables(raw)})
 			return nil
 		})
 		break
@@ -1799,7 +1823,7 @@ func (h *AdminHandler) HandlePromptTarUpload(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	files, extractErr := extractArchive(buf, hdr.Filename)
+	files, extractErr := extractArchiveWithMtime(buf, hdr.Filename)
 	if extractErr != "" {
 		writeJSON(w, 400, resp(1001, extractErr, "", "", nil))
 		return
@@ -1816,7 +1840,8 @@ func (h *AdminHandler) HandlePromptTarUpload(w http.ResponseWriter, r *http.Requ
 	// 校验模板中引用的系统变量是否已配置（仅提示，不阻断上传）
 	var warnings []string
 	rePH := regexp.MustCompile(`\{\{([^}]+)\}\}`)
-	for name, content := range files {
+	for name, entry := range files {
+		content := entry.content
 		for _, m := range rePH.FindAllStringSubmatch(content, -1) {
 			inner := strings.TrimSpace(m[1])
 			if strings.HasPrefix(inner, "section:") || strings.HasPrefix(inner, "request.") {
@@ -1834,10 +1859,15 @@ func (h *AdminHandler) HandlePromptTarUpload(w http.ResponseWriter, r *http.Requ
 		os.RemoveAll(promptsDir)
 	}
 	os.MkdirAll(promptsDir, 0755)
-	for name, content := range files {
+	for name, entry := range files {
 		dest := filepath.Join(promptsDir, name)
 		os.MkdirAll(filepath.Dir(dest), 0755)
-		os.WriteFile(dest, []byte(content), 0644)
+		os.WriteFile(dest, []byte(entry.content), 0644)
+		// 还原归档内文件的原始修改时间，避免解压后统一变成「上传时间」
+		if entry.mtimeMs > 0 {
+			mt := time.UnixMilli(entry.mtimeMs)
+			_ = os.Chtimes(dest, mt, mt)
+		}
 	}
 
 	// 重新扫描并同步 interfaces
@@ -1869,16 +1899,50 @@ func (h *AdminHandler) HandleMemoryContent(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, 404, resp(1001, "记忆文件不存在", "", "", nil))
 		return
 	}
+	kind := "md"
+	if strings.HasSuffix(strings.ToLower(filename), ".db") {
+		kind = "db"
+	}
 	writeJSON(w, 200, resp(0, "success", "", "", map[string]interface{}{
 		"filename": filename,
 		"content":  content,
+		"kind":     kind,
 		"hash":     contentHash(content),
 	}))
 }
 
-// HandleMemoryUpdate 在线保存单个记忆 .md 文件（乐观锁：基于内容哈希的冲突检测，同提示词编辑）。
+// HandleMemoryDbPreview 只读预览 .db 记忆文件（表清单 + 分页数据）。
+func (h *AdminHandler) HandleMemoryDbPreview(w http.ResponseWriter, r *http.Request) {
+	path := strings.TrimPrefix(r.URL.Path, "/admin/memory/")
+	filename := strings.TrimSuffix(path, "/db-preview")
+	if !strings.HasSuffix(strings.ToLower(filename), ".db") {
+		writeJSON(w, 400, resp(1001, "仅支持预览 .db 文件", "", "", nil))
+		return
+	}
+	table := r.URL.Query().Get("table")
+	page := atoiDefault(r.URL.Query().Get("page"), 1)
+	pageSize := atoiDefault(r.URL.Query().Get("page_size"), 10)
+	data, err := engine.PreviewMemoryDb(h.cfg.Sys.DataDir, filename, table, page, pageSize)
+	if err != nil {
+		slog.Warn("memory_db_preview_failed", "filename", filename, "table", table, "err", err)
+		writeJSON(w, 400, resp(1001, "无法预览数据库: "+err.Error(), "", "", nil))
+		return
+	}
+	if data == nil {
+		writeJSON(w, 404, resp(1001, "记忆文件不存在", "", "", nil))
+		return
+	}
+	writeJSON(w, 200, resp(0, "success", "", "", data))
+}
+
+// HandleMemoryUpdate 在线保存单个记忆 .md 文件（新建或更新；乐观锁：基于内容哈希的冲突检测，同提示词编辑）。
+// 仅支持 .md 文本编辑；.db 为二进制，不支持在线编辑。
 func (h *AdminHandler) HandleMemoryUpdate(w http.ResponseWriter, r *http.Request) {
 	filename := strings.TrimPrefix(r.URL.Path, "/admin/memory/")
+	if strings.HasSuffix(strings.ToLower(filename), ".db") {
+		writeJSON(w, 400, resp(1001, "仅支持编辑 .md 记忆文件", "", "", nil))
+		return
+	}
 	var body struct {
 		Content  string `json:"content"`
 		BaseHash string `json:"base_hash"`
@@ -1893,19 +1957,22 @@ func (h *AdminHandler) HandleMemoryUpdate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	current, ok := engine.GetMemory(h.cfg.Sys.DataDir, filename)
-	if !ok {
-		writeJSON(w, 404, resp(1001, "记忆文件不存在", "", "", nil))
-		return
-	}
+	current, exists := engine.GetMemory(h.cfg.Sys.DataDir, filename)
+	isNew := !exists
 
-	currentHash := contentHash(current)
-	// 乐观锁：保存前内容已被他人/上传包改动，且未显式强制覆盖 → 409 返回服务端最新内容
-	if !body.Force && body.BaseHash != "" && body.BaseHash != currentHash {
-		writeJSON(w, 409, resp(1001, "文件已被他人修改，保存失败", "", "", map[string]interface{}{
-			"filename": filename, "content": current, "hash": currentHash,
-		}))
-		return
+	// 已存在文件：乐观锁冲突检测（必须带 base_hash 才能更新，避免「新建」静默覆盖）
+	if !isNew {
+		currentHash := contentHash(current)
+		if !body.Force && body.BaseHash == "" {
+			writeJSON(w, 400, resp(1001, "文件已存在: "+filename, "", "", nil))
+			return
+		}
+		if !body.Force && body.BaseHash != "" && body.BaseHash != currentHash {
+			writeJSON(w, 409, resp(1001, "文件已被他人修改，保存失败", "", "", map[string]interface{}{
+				"filename": filename, "content": current, "hash": currentHash,
+			}))
+			return
+		}
 	}
 
 	// 规模校验：与上传保持一致（单文件 ≤ 100KB，总量 ≤ 2MB）
@@ -1938,12 +2005,16 @@ func (h *AdminHandler) HandleMemoryUpdate(w http.ResponseWriter, r *http.Request
 		username = u
 	}
 	ip := clientIP(r)
-	slog.Info("memory_updated", "by", username, "from_ip", ip, "filename", safe, "force", body.Force)
+	slog.Info("memory_saved", "by", username, "from_ip", ip, "filename", safe, "is_new", isNew, "force", body.Force)
 
 	// 保存后自动全量推送到所有已配置的 runner（新 session 才生效；失败不阻塞保存结果）
 	h.syncMemoryToRunners()
 
-	writeJSON(w, 200, resp(0, "保存成功", "", "", map[string]interface{}{
+	msg := "保存成功"
+	if isNew {
+		msg = "创建成功，下一个新任务生效"
+	}
+	writeJSON(w, 200, resp(0, msg, "", "", map[string]interface{}{
 		"filename": safe,
 		"hash":     contentHash(body.Content),
 	}))
@@ -1985,10 +2056,10 @@ func (h *AdminHandler) HandleMemoryUpload(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 收集待写入的 .md 文件内容
+	// 收集待写入的 .md / .db 文件内容
 	type pendingFile struct {
 		name    string
-		content string
+		content string // .md 为 utf8 文本；.db 为 base64 编码二进制
 	}
 	var pending []pendingFile
 
@@ -1996,6 +2067,8 @@ func (h *AdminHandler) HandleMemoryUpload(w http.ResponseWriter, r *http.Request
 	switch {
 	case strings.HasSuffix(lower, ".md"):
 		pending = append(pending, pendingFile{name: filename, content: string(data)})
+	case strings.HasSuffix(lower, ".db"):
+		pending = append(pending, pendingFile{name: filename, content: base64.StdEncoding.EncodeToString(data)})
 	case strings.HasSuffix(lower, ".xmind"):
 		// 将 .xmind 脑图转为 Markdown，存为同名 .md
 		md, err := engine.XmindToMarkdown(data)
@@ -2007,20 +2080,17 @@ func (h *AdminHandler) HandleMemoryUpload(w http.ResponseWriter, r *http.Request
 		pending = append(pending, pendingFile{name: mdName, content: md})
 	case strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") ||
 		strings.HasSuffix(lower, ".tar") || strings.HasSuffix(lower, ".zip"):
-		// 复用 extractArchive 解压，传 nil 不剥离顶级目录
-		entries, errMsg := extractArchive(data, filename)
+		// 复用 extractMemoryArchive 解压，支持 .md + .db。
+		entries, errMsg := extractMemoryArchive(data, filename)
 		if errMsg != "" {
 			writeJSON(w, 400, resp(1001, errMsg, "", "", nil))
 			return
 		}
-		for name, content := range entries {
-			if !strings.HasSuffix(strings.ToLower(name), ".md") {
-				continue
-			}
-			pending = append(pending, pendingFile{name: name, content: content})
+		for _, e := range entries {
+			pending = append(pending, pendingFile{name: e.name, content: e.content})
 		}
 	default:
-		writeJSON(w, 400, resp(1001, "仅支持 .md / .xmind / .tar.gz / .tgz / .zip 文件", "", "", nil))
+		writeJSON(w, 400, resp(1001, "仅支持 .md / .db / .xmind / .tar.gz / .tgz / .zip 文件", "", "", nil))
 		return
 	}
 
@@ -2295,8 +2365,10 @@ func (h *AdminHandler) HandleSessionDelete(w http.ResponseWriter, r *http.Reques
 	}
 
 	// 逻辑删除（控制面 DB 状态必须始终由控制面维护）：
-	// 该 session_key 下未完成任务标记为 cancelled，session 标记为 closed。
+	// 该 session_key / session_id 下未完成任务标记为 cancelled，session 标记为 closed。
 	cancelled := h.store.CancelBySessionKey(session.SessionKey)
+	cancelled += h.queue.CancelBySessionKeyInQueue(session.SessionKey)
+	cancelled += h.queue.CancelBySessionIDInQueue(sessionID)
 	h.store.CloseSession(sessionID)
 
 	// 会话在远端 runner 上：转发删除（runner 侧删 workdir + 会话历史 + 取消在跑任务）。
@@ -2596,8 +2668,14 @@ func (h *AdminHandler) HandleSessionFileRaw(w http.ResponseWriter, r *http.Reque
 
 	slog.Info("file_preview_engine", "engine", engine, "session_id", sessionID, "path", relPath, "src_size", len(fileBuf), "pdf_size", len(pdfBuf))
 
+	asAttachment := r.URL.Query().Get("download") == "1" || r.URL.Query().Get("download") == "true"
+	pdfName := strings.TrimSuffix(base, filepath.Ext(base)) + ".pdf"
 	w.Header().Set("Content-Type", "application/pdf")
-	w.Header().Set("Content-Disposition", `inline; filename*=UTF-8''`+url.PathEscape(strings.TrimSuffix(base, filepath.Ext(base))+".pdf"))
+	disp := "inline"
+	if asAttachment {
+		disp = "attachment"
+	}
+	w.Header().Set("Content-Disposition", disp+"; filename*=UTF-8''"+url.PathEscape(pdfName))
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(pdfBuf)))
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -2978,6 +3056,29 @@ func mustParseJSON(s string) interface{} {
 // extractArchive 解压 .tar / .tar.gz / .tgz / .zip 包，返回 {filename: content}。
 // 顶层固定前缀 "prompts/" 会被剥离。失败时返回错误信息（files 为 nil 表示格式错误，为空表示可解压但无 .md）。
 func extractArchive(buf []byte, origName string) (map[string]string, string) {
+	entries, errMsg := extractArchiveWithMtime(buf, origName)
+	if errMsg != "" {
+		return nil, errMsg
+	}
+	if entries == nil {
+		return nil, ""
+	}
+	files := make(map[string]string, len(entries))
+	for name, e := range entries {
+		files[name] = e.content
+	}
+	return files, ""
+}
+
+// archiveEntry 携带归档内文件的原始修改时间（毫秒时间戳；0 = 未提供）。
+type archiveEntry struct {
+	content string
+	mtimeMs int64
+}
+
+// extractArchiveWithMtime 解压 .tar / .tar.gz / .tgz / .zip 包（仅 .md），
+// 返回 {filename: {content, mtimeMs}}；保留归档内原始修改时间。
+func extractArchiveWithMtime(buf []byte, origName string) (map[string]archiveEntry, string) {
 	lower := strings.ToLower(origName)
 
 	// ── Zip ──
@@ -2986,7 +3087,7 @@ func extractArchive(buf []byte, origName string) (map[string]string, string) {
 		if err != nil {
 			return nil, "无法解压 zip 文件"
 		}
-		files := make(map[string]string)
+		files := make(map[string]archiveEntry)
 		for _, entry := range zr.File {
 			if entry.FileInfo().IsDir() || !strings.HasSuffix(entry.Name, ".md") {
 				continue
@@ -2997,7 +3098,12 @@ func extractArchive(buf []byte, origName string) (map[string]string, string) {
 			}
 			data, _ := io.ReadAll(rc)
 			rc.Close()
-			files[strings.TrimPrefix(entry.Name, "prompts/")] = string(data)
+			// zip 的修改时间精度仅到 2 秒（DOS 格式）。
+			var mtimeMs int64
+			if entry.Modified.After(time.Unix(0, 0)) {
+				mtimeMs = entry.Modified.UnixMilli()
+			}
+			files[strings.TrimPrefix(entry.Name, "prompts/")] = archiveEntry{content: string(data), mtimeMs: mtimeMs}
 		}
 		return files, ""
 	}
@@ -3015,7 +3121,7 @@ func extractArchive(buf []byte, origName string) (map[string]string, string) {
 	}
 
 	tr := tar.NewReader(raw)
-	files := make(map[string]string)
+	files := make(map[string]archiveEntry)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -3028,7 +3134,12 @@ func extractArchive(buf []byte, origName string) (map[string]string, string) {
 			continue
 		}
 		data, _ := io.ReadAll(tr)
-		files[strings.TrimPrefix(hdr.Name, "prompts/")] = string(data)
+		// tar 的 mtime 为秒级时间戳。
+		var mtimeMs int64
+		if !hdr.ModTime.IsZero() {
+			mtimeMs = hdr.ModTime.UnixMilli()
+		}
+		files[strings.TrimPrefix(hdr.Name, "prompts/")] = archiveEntry{content: string(data), mtimeMs: mtimeMs}
 	}
 	return files, ""
 }
@@ -3037,3 +3148,84 @@ var _ = bytes.NewReader
 var _ = zip.Reader{}
 var _ = io.EOF
 var _ = fmt.Sprintf
+
+// extractMemoryArchive 解压记忆库压缩包（.zip / .tar / .tar.gz / .tgz），返回
+// []{name, content}，其中 .md 为 utf8 文本，.db 为 base64 编码二进制。
+type memoryArchiveEntry struct {
+	name    string
+	content string
+}
+
+func extractMemoryArchive(buf []byte, origName string) ([]memoryArchiveEntry, string) {
+	lower := strings.ToLower(origName)
+
+	// ── Zip ──
+	if strings.HasSuffix(lower, ".zip") || (len(buf) >= 2 && buf[0] == 0x50 && buf[1] == 0x4b) {
+		zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
+		if err != nil {
+			return nil, "无法解压 zip 文件"
+		}
+		var files []memoryArchiveEntry
+		for _, entry := range zr.File {
+			if entry.FileInfo().IsDir() {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(entry.Name))
+			if ext != ".md" && ext != ".db" {
+				continue
+			}
+			rc, err := entry.Open()
+			if err != nil {
+				continue
+			}
+			data, _ := io.ReadAll(rc)
+			rc.Close()
+			name := strings.TrimPrefix(entry.Name, "prompts/")
+			if ext == ".db" {
+				files = append(files, memoryArchiveEntry{name: name, content: base64.StdEncoding.EncodeToString(data)})
+			} else {
+				files = append(files, memoryArchiveEntry{name: name, content: string(data)})
+			}
+		}
+		return files, ""
+	}
+
+	// ── Tar / Tar.gz ──
+	var raw io.Reader = bytes.NewReader(buf)
+	if strings.HasSuffix(lower, ".gz") || strings.HasSuffix(lower, ".tgz") ||
+		(len(buf) >= 2 && buf[0] == 0x1f && buf[1] == 0x8b) {
+		gzr, err := gzip.NewReader(bytes.NewReader(buf))
+		if err != nil {
+			return nil, "无法解压 gzip 文件"
+		}
+		defer gzr.Close()
+		raw = gzr
+	}
+
+	tr := tar.NewReader(raw)
+	var files []memoryArchiveEntry
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, "无法解压 tar 文件"
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(hdr.Name))
+		if ext != ".md" && ext != ".db" {
+			continue
+		}
+		data, _ := io.ReadAll(tr)
+		name := strings.TrimPrefix(hdr.Name, "prompts/")
+		if ext == ".db" {
+			files = append(files, memoryArchiveEntry{name: name, content: base64.StdEncoding.EncodeToString(data)})
+		} else {
+			files = append(files, memoryArchiveEntry{name: name, content: string(data)})
+		}
+	}
+	return files, ""
+}

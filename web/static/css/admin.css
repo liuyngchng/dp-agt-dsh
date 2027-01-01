@@ -1278,3 +1278,25 @@ th.col-num { text-align: right; }
 .md-toc-link.active { background: #dbe9ff; color: #0b57d0; font-weight: 600; }
 .md-toc-no { flex: 0 0 auto; color: #0969da; font-weight: 600; -webkit-user-select: none; user-select: none; }
 .md-toc-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 表格加载蒙版：绝对定位遮罩 + 菊花，不参与布局避免抖动 */
+.table-scroll { position: relative; }
+.table-loading-mask {
+    position: absolute;
+    inset: 0;
+    background: rgba(255, 255, 255, 0.65);
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+}
+.table-loading-inner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    color: #4b6cb7;
+    font-size: 0.85rem;
+}
+.table-loading-inner i { font-size: 1.4rem; }

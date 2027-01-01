@@ -74,6 +74,10 @@ func main() {
 		os.Exit(1)
 	}
 
+	// 数据共享（agent-store.db）独立 SQLite，滚动过期天数来自 sys.agent_store_retention_days。
+	engine.InitAgentStore(cfg.Sys.DataDir, cfg.Sys.AgentStoreRetentionDays)
+	defer engine.CloseAgentStore()
+
 	// 迁移：将旧版明文 api_auth_token 哈希化（一次性）
 	migrateAPITokenToHash(s)
 
@@ -174,6 +178,18 @@ func main() {
 	mux.Handle("/api/v1/", auth.APITokenMiddleware(http.HandlerFunc(ph.Handle)))
 	mux.Handle("/api/tasks", auth.APITokenMiddleware(th))
 	mux.Handle("/api/task/", auth.APITokenMiddleware(th))
+
+	// ── 数据共享（Agent 跨任务读写接口，独立 Bearer Token 鉴权，控制面唯一权威源） ──
+	mux.HandleFunc("/api/store", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/store" {
+			http.NotFound(w, r)
+			return
+		}
+		ah.HandleAgentStore(w, r)
+	})
+	mux.HandleFunc("/api/store/", func(w http.ResponseWriter, r *http.Request) {
+		ah.HandleAgentStore(w, r)
+	})
 
 	// ── 管理后台（Web Cookie 认证） ──
 	adminMux := http.NewServeMux()
@@ -544,12 +560,46 @@ func main() {
 			}
 			return
 		}
+		if strings.HasSuffix(path, "/db-preview") {
+			if r.Method == "GET" {
+				ah.HandleMemoryDbPreview(w, r)
+			} else {
+				http.NotFound(w, r)
+			}
+			return
+		}
 		switch r.Method {
 		case "PUT":
 			ah.HandleMemoryUpdate(w, r)
 		case "DELETE":
 			ah.HandleMemoryDelete(w, r)
 		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// 数据共享（Agent 跨任务共享数据浏览）
+	adminMux.HandleFunc("/admin/agent-store", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "GET":
+			ah.HandleAgentStoreOverview(w, r)
+		case "DELETE":
+			ah.HandleAgentStoreEntryDelete(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/agent-store/help", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			ah.HandleAgentStoreHelp(w, r)
+		} else {
+			http.NotFound(w, r)
+		}
+	})
+	adminMux.HandleFunc("/admin/agent-store/preview", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			ah.HandleAgentStorePreview(w, r)
+		} else {
 			http.NotFound(w, r)
 		}
 	})
@@ -750,6 +800,11 @@ func cleanupExpired(s *store.Store, cfg *config.Config) {
 		if job.FilePath != "" {
 			_ = os.Remove(job.FilePath)
 		}
+	}
+
+	// 数据共享（agent-store.db）滚动过期清理
+	if pruned := engine.AgentStorePrune(cfg.Sys.DataDir); pruned > 0 {
+		slog.Info("agent_store_cleanup_done", "pruned", pruned)
 	}
 
 	deletedTasks, expiredSessions := s.CleanupExpired(retentionDays)
